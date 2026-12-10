@@ -86,6 +86,7 @@ enum QPoolFuncIds
     QP_GET_POSITION = 4,
     QP_GET_PROPOSAL = 5,
     QP_GET_STATS = 6,
+    QP_GET_SOURCE = 7,
 };
 
 class ContractTestingQPool : protected ContractTesting
@@ -325,6 +326,16 @@ public:
         QPOOL::GetStats_output output;
         callFunction(QPOOL_CONTRACT_INDEX, QP_GET_STATS, input, output);
         return output;
+    }
+
+    // Same layout as QPOOL's GetSource_input/_output. Returns found (0/1) and the ledger's holdings count.
+    uint32 getSource(const id& source, uint64 kind, uint64 assetName, uint64& holdings)
+    {
+        struct { id source; uint64 kind; uint64 assetName; } input{ source, kind, assetName };
+        struct { uint32 found; uint64 v[12]; } output;
+        callFunction(QPOOL_CONTRACT_INDEX, QP_GET_SOURCE, input, output);
+        holdings = output.v[1];
+        return output.found;
     }
 
     // ---- helpers ----
@@ -1399,6 +1410,16 @@ TEST(TestQPool, DividendPayerNeedsThePayersConsent)
     auto dB = t.depositAsset(CREATOR, c.poolId, tokB, 1000, 1000);
     EXPECT_EQ(dB.returnCode, QPOOL_OK);
     EXPECT_EQ(t.getState()->holdings.get(dB.holdingId).dividendPayer, BOB);
+
+    // GetSource finds each TOKEN ledger by (source, kind, assetName): TOKA's under its issuer,
+    // TOKB's under BOB, and none under QUTIL.
+    uint64 ledgerHoldings = 0;
+    EXPECT_EQ(t.getSource(TOKEN_ISSUER, QPOOL_SOURCE_TOKEN, tokA.assetName, ledgerHoldings), 1U);
+    EXPECT_EQ(ledgerHoldings, 1ULL);
+    EXPECT_EQ(t.getSource(BOB, QPOOL_SOURCE_TOKEN, tokB.assetName, ledgerHoldings), 1U);
+    EXPECT_EQ(ledgerHoldings, 1ULL);
+    EXPECT_EQ(t.getSource(QUTIL_ID, QPOOL_SOURCE_TOKEN, tokA.assetName, ledgerHoldings), 0U);
+    EXPECT_EQ(t.getSource(TOKEN_ISSUER, QPOOL_SOURCE_TOKEN, tokB.assetName, ledgerHoldings), 0U);
 
     // While QPOOL holds the token its payer is frozen, so it never has two ledgers.
     EXPECT_EQ(t.registerDividendPayer(TOKEN_ISSUER, tokB, NULL_ID), QPOOL_ERR_PAYER_LOCKED);

@@ -882,7 +882,8 @@ struct QPOOL : public ContractBase
     };
 
     // assetName: ledger's bound asset (0 = unbound CONTRACT ledger, no win).
-    struct GetSource_input { id source; uint64 kind; };
+    // Input assetName is part of the ledger key for TOKEN sources (0 for CONTRACT).
+    struct GetSource_input { id source; uint64 kind; uint64 assetName; };
     struct GetSource_output
     {
         uint32 found; uint64 assetName; uint64 holdings; uint64 recognized; uint64 unsettled;
@@ -3114,6 +3115,7 @@ struct QPOOL : public ContractBase
     {
         locals.key.source = input.source;
         locals.key.kind = input.kind;
+        locals.key.assetName = input.assetName;
         if (!state.get().sources.get(locals.key, locals.led)) return;
         output.found = 1;
         output.assetName = locals.led.assetName;
