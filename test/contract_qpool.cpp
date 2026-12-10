@@ -76,6 +76,7 @@ enum QPoolProcIds
     QP_SET_PERMISSIONED = 18,
     QP_REGISTER_DIVIDEND_PAYER = 26,
     QP_RESCALE_HOLDING = 28,
+    QP_PAY_DIVIDEND = 29,
 };
 
 enum QPoolFuncIds
@@ -276,6 +277,23 @@ public:
         QPOOL::SettleIpo_output output;
         invokeUserProcedure(QPOOL_CONTRACT_INDEX, QP_SETTLE_IPO, input, output, from, 0);
         return output;
+    }
+
+    // Same layout as QPOOL's PayDividend_input/_output.
+    uint32 payDividend(const id& from, const Asset& asset, uint64 amount)
+    {
+        struct { Asset asset; } input{ asset };
+        struct { uint32 returnCode; uint64 paid; } output;
+        increaseEnergy(from, amount);
+        invokeUserProcedure(QPOOL_CONTRACT_INDEX, QP_PAY_DIVIDEND, input, output, from, amount);
+        return output.returnCode;
+    }
+
+    // A plain QU transfer (no procedure) from a wallet to QPOOL, as the tick processor delivers it.
+    void plainTransfer(const id& from, uint64 amount)
+    {
+        increaseEnergy(QPOOL_ID, amount);
+        notifyContractOfIncomingTransfer(from, QPOOL_ID, amount, QPI::TransferType::standardTransaction);
     }
 
     // ---- functions ----
@@ -1328,6 +1346,11 @@ TEST(TestQPool, IpoReconcileFindsWinAfterEmptySnapshotAndPairsName)
     t.getState()->ipoSnapEpoch = bidEpoch;
     t.getState()->ipoSnapPot = 0;
     t.getState()->ipoRefundEscrow = 2000;
+    // An older contract's share whose name was never paired, sent to QPOOL: not new this epoch,
+    // so it can't be mistaken for the target's.
+    issueAndGive(NULL_ID, "OLDNAME", NUMBER_OF_COMPUTORS, QX_CONTRACT_INDEX, QPOOL_ID, 1);
+    t.getState()->contractNames.set(assetNameOf("OLDNAME"), 0);
+    t.getState()->nameBaselineDone = 1;       // as after QPOOL's first BEGIN_EPOCH
     issueAndGive(NULL_ID, "IPOTGT", NUMBER_OF_COMPUTORS, QX_CONTRACT_INDEX, QPOOL_ID, 10);
 
     system.epoch = bidEpoch + 1;
@@ -1344,7 +1367,8 @@ TEST(TestQPool, IpoReconcileFindsWinAfterEmptySnapshotAndPairsName)
     EXPECT_EQ(t.getState()->indexNames.get(target), name);
 }
 
-// Numbers that don't add up (more refunds than QPOOL had at stake) keep the snapshot.
+// Numbers that don't add up (more refunds than QPOOL had at stake) but QPOOL holds every seat's
+// share: nothing to trim, the snapshot's rows stand.
 TEST(TestQPool, IpoReconcileKeepsSnapshotWhenRefundsDontAddUp)
 {
     ContractTestingQPool t;
@@ -1375,6 +1399,53 @@ TEST(TestQPool, IpoReconcileKeepsSnapshotWhenRefundsDontAddUp)
     ASSERT_TRUE(t.getIpoSeat(target, 900, seat));
     EXPECT_EQ(seat.shares, 5ULL);
     EXPECT_EQ(seat.spent, 4500ULL);
+}
+
+// Refunds that don't add up and fewer shares than the snapshot's seats (a lower-index contract
+// outbid QPOOL after it): the seats are trimmed to the shares held, lowest price first, so the
+// holding settles instead of failing NAME_UNPROVEN forever.
+TEST(TestQPool, IpoReconcileTrimsSeatsToHeldSharesWhenRefundsDontAddUp)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    const uint64 target = QPOOL_CONTRACT_INDEX + 1;
+    const uint64 bidEpoch = system.epoch;
+    const uint64 name = assetNameOf("IPOTGT");
+
+    uint64 hid = t.fabricateIpoHolding(pid, target, { 1000, 900 }, 14500, 0);
+    uint64 rowIdx = t.fabricateIpoTarget(target, bidEpoch, bidEpoch, 900, 0, 15, 14500);
+    t.setIpoSeat(target, 1000, 10, 9000);
+    t.setIpoSeat(target, 900, 5, 4500);
+    // Refunds can't be told apart (the snapshot's pot isn't from this epoch).
+    t.getState()->ipoSnapEpoch = bidEpoch - 1;
+    t.getState()->ipoSnapPot = 0;
+    t.getState()->ipoRefundEscrow = 5000;
+    increaseEnergy(QPOOL_ID, 5000);
+    issueAndGive(NULL_ID, "IPOTGT", NUMBER_OF_COMPUTORS, QX_CONTRACT_INDEX, QPOOL_ID, 12);
+    t.getState()->indexNames.set(target, name);
+    t.getState()->contractNames.set(name, target);
+
+    system.epoch = bidEpoch + 1;
+    t.beginEpoch();
+
+    EXPECT_EQ(t.getState()->ipoReconcileFallbacks, 1ULL);
+    // 3 seats trimmed from the 900 run: 10 at 1000 and 2 at 900 kept, each at the snapshot's 900.
+    auto h = t.getHolding(hid);
+    EXPECT_EQ(h.ipoSettled, 1ULL);
+    EXPECT_EQ(h.shares, 12ULL);
+    EXPECT_EQ(h.costBasis, 12ULL * 900ULL);
+    // 14,500 - 10,800 = 3,700 came back to Alice and Bob from the refund escrow.
+    EXPECT_EQ(t.getState()->ipoRefundEscrow, 5000ULL - 3700ULL);
+    EXPECT_EQ(t.getState()->ipoTargets.get(rowIdx).ipoContractIndex, 0ULL);
+}
+
+// ALLOCATE had no source of per-pool unattributed QU, so it can't be proposed.
+TEST(TestQPool, AllocateKindCantBeProposed)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    uint64 hid = t.fabricateHolding(pid, 1000000);
+    EXPECT_EQ(t.propose(ALICE, pid, 6, t.token(), 1000, 0, 0, hid).returnCode, QPOOL_ERR_INVALID_INPUT);
 }
 
 // ======================== Security regressions ========================
@@ -1426,9 +1497,48 @@ TEST(TestQPool, DividendPayerNeedsThePayersConsent)
     EXPECT_EQ(t.registerDividendPayer(TOKEN_ISSUER, tokA, CAROL), QPOOL_ERR_PAYER_LOCKED);
 }
 
-// F4: rescaling a holding while a SELL/ALLOCATE vote on it is open would let a small holder outvote
-// the rest (cast votes and eligibleWeight stay at the old scale). A bought holding's rescale also
-// keeps the pool's committedTotal in step.
+// A wallet that pays for two tracked tokens can't be auto-attributed: its plain transfer is handed
+// back instead of becoming QPOOL revenue, and PayDividend credits the token it names. A payer with one
+// tracked token is still attributed from a plain transfer.
+TEST(TestQPool, AmbiguousPlainTransferIsHandedBackAndPayDividendNamesTheToken)
+{
+    ContractTestingQPool t;
+    auto c = t.createPool(CREATOR, POOL_NAME, 0);
+    issueAndGive(TOKEN_ISSUER, "TOKA", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
+    issueAndGive(TOKEN_ISSUER, "TOKB", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
+    Asset tokA{ TOKEN_ISSUER, assetNameOf("TOKA") };
+    Asset tokB{ TOKEN_ISSUER, assetNameOf("TOKB") };
+    auto dA = t.depositAsset(CREATOR, c.poolId, tokA, 1000, 1000);
+    ASSERT_EQ(dA.returnCode, QPOOL_OK);
+
+    // One tracked token: a plain transfer from the issuer is TOKA's dividend.
+    t.plainTransfer(TOKEN_ISSUER, 100000);
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 99000ULL);
+
+    // A second token of the same issuer (anyone holding one share could add it).
+    auto dB = t.depositAsset(CREATOR, c.poolId, tokB, 1, 1);
+    ASSERT_EQ(dB.returnCode, QPOOL_OK);
+    uint64 revenueBefore = t.getStats().pendingRevenue;
+    sint64 issuerBefore = getBalance(TOKEN_ISSUER);
+    t.plainTransfer(TOKEN_ISSUER, 100000);
+    EXPECT_EQ(getBalance(TOKEN_ISSUER) - issuerBefore, 100000);         // handed back
+    EXPECT_EQ(t.getStats().pendingRevenue, revenueBefore);               // not kept as revenue
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 99000ULL);
+
+    // PayDividend names the token: TOKA's holders get it, TOKB's don't.
+    EXPECT_EQ(t.payDividend(TOKEN_ISSUER, tokA, 50000), QPOOL_OK);
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 99000ULL + 49500ULL);
+    EXPECT_EQ(t.getHolding(dB.holdingId).totalPayouts, 0ULL);
+    // A token QPOOL doesn't track is refunded.
+    sint64 outsiderBefore = getBalance(OUTSIDER);
+    EXPECT_EQ(t.payDividend(OUTSIDER, Asset{ TOKEN_ISSUER, assetNameOf("NOPE") }, 7000), QPOOL_ERR_NOT_FOUND);
+    EXPECT_EQ(getBalance(OUTSIDER) - outsiderBefore, 7000);
+}
+
+// F4: rescaling a holding while a SELL vote on it may still be cast would let a small holder outvote
+// the rest (cast votes and eligibleWeight stay at the old scale). The check is O(1): the latest SELL
+// proposal's open tick, waited out for its lifetime. A bought holding's rescale also keeps the pool's
+// committedTotal in step.
 TEST(TestQPool, RescaleHoldingRefusedWhileProposalOpenAndKeepsCommittedTotal)
 {
     ContractTestingQPool t;
@@ -1436,28 +1546,26 @@ TEST(TestQPool, RescaleHoldingRefusedWhileProposalOpenAndKeepsCommittedTotal)
     uint64 hid = t.fabricateHolding(pid, 1000000);
     uint64 committedBefore = t.getPool(pid).committedTotal;
 
-    QPOOL::Proposal prop;
-    setMemory(prop, 0);
-    prop.poolId = pid;
-    prop.kind = QPOOL_KIND_ALLOCATE;
-    prop.holdingId = hid;
-    prop.openTick = system.tick;
-    prop.status = QPOOL_PROP_OPEN;
-    t.getState()->proposals.set(0, prop);
-    t.getState()->proposalCount = 1;
+    // A real SELL proposal records its open tick on the holding.
+    auto pr = t.propose(ALICE, pid, QPOOL_KIND_SELL_QX, t.token(), 1000, 100, 10, hid);
+    ASSERT_EQ(pr.returnCode, QPOOL_OK);
+    EXPECT_EQ(t.getState()->holdings.get(hid).lastSellOpenTick, (uint64)system.tick);
 
     EXPECT_EQ(t.rescaleHolding(ALICE, hid, 10), QPOOL_ERR_PROPOSAL_OPEN);
-    prop.status = QPOOL_PROP_PASSED;
-    t.getState()->proposals.set(0, prop);
+    t.advanceTicks(QPOOL_PROPOSAL_LIFETIME);
     EXPECT_EQ(t.rescaleHolding(ALICE, hid, 10), QPOOL_ERR_PROPOSAL_OPEN);
 
-    prop.status = QPOOL_PROP_EXECUTED;
-    t.getState()->proposals.set(0, prop);
+    t.advanceTicks(1);
     EXPECT_EQ(t.rescaleHolding(OUTSIDER, hid, 10), QPOOL_ERR_NOT_MEMBER);
     EXPECT_EQ(t.rescaleHolding(ALICE, hid, 10), QPOOL_OK);
     EXPECT_EQ(t.getHolding(hid).costBasis, 10000000ULL);
     EXPECT_EQ(t.getPosition(hid, ALICE).cost, 6000000ULL);
+    EXPECT_EQ(t.getPosition(hid, BOB).cost, 4000000ULL);
     EXPECT_EQ(t.getPool(pid).committedTotal, committedBefore + 9000000ULL);
+
+    // A resting offer from any roster member still blocks it.
+    ASSERT_EQ(t.offerPosition(BOB, hid, 4000000, 1), QPOOL_OK);
+    EXPECT_EQ(t.rescaleHolding(ALICE, hid, 2), QPOOL_ERR_OFFERS_PENDING);
 }
 
 // #10: money handed back or deposited after a BUY proposal opened has no vote on it, but the money
