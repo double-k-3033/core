@@ -15,34 +15,41 @@ using namespace QPI;
 // IPO bids only fire from user procedures, below SELF_INDEX.
 
 // ---- Capacities (powers of two where a HashMap needs it) ----
-constexpr uint64 QPOOL_MAX_POOLS                 = 1024;
-constexpr uint64 QPOOL_MAX_CONTRIBUTORS_PER_POOL = 256;
-constexpr uint64 QPOOL_MAX_HOLDINGS              = 131072;
-constexpr uint64 QPOOL_MAX_HOLDINGS_PER_POOL     = 128;
-// Capped at one live proposal per (member, pool): see Propose.
-constexpr uint64 QPOOL_MAX_PROPOSALS             = 262144;
-constexpr uint64 QPOOL_MAX_CONTRIBUTIONS         = 262144;
-constexpr uint64 QPOOL_MAX_OWNERSHIP             = 524288;
-constexpr uint64 QPOOL_MAX_OFFERS                = 131072;
-constexpr uint64 QPOOL_MAX_ADMITTED              = 262144;
+// Sized for early adoption, as the core docs recommend: the node re-hashes the whole state in every
+// tick QPOOL writes it, so unused capacity costs execution fees. All of it can grow later (EXPAND).
+// About 22 MB of state.
+constexpr uint64 QPOOL_MAX_POOLS                 = 256;
+constexpr uint64 QPOOL_MAX_CONTRIBUTORS_PER_POOL = 64;
+constexpr uint64 QPOOL_MAX_HOLDINGS_PER_POOL     = 64;
+constexpr uint64 QPOOL_MAX_HOLDINGS              = QPOOL_MAX_POOLS * QPOOL_MAX_HOLDINGS_PER_POOL;
 // ---- Per-pool quotas: pools x quota, never cross-pool CAPACITY ----
-constexpr uint64 QPOOL_MAX_OFFERS_PER_POOL       = 128;
-constexpr uint64 QPOOL_MAX_ADMITTED_PER_POOL     = 256;
-constexpr uint64 QPOOL_MAX_OWNERSHIP_PER_POOL    = 512;
+constexpr uint64 QPOOL_MAX_OFFERS_PER_POOL       = 64;
+constexpr uint64 QPOOL_MAX_ADMITTED_PER_POOL     = 128;
+constexpr uint64 QPOOL_MAX_OWNERSHIP_PER_POOL    = 256;
 // Live vote rows per pool; the shared votes table holds pools x this, so no pool can fill it for the others.
-constexpr uint64 QPOOL_MAX_VOTES_PER_POOL        = 512;
+constexpr uint64 QPOOL_MAX_VOTES_PER_POOL        = 256;
 // Capped well below the holding quota: deposits can't crowd out buys.
 constexpr uint64 QPOOL_MAX_DEPOSITS_PER_POOL     = 32;
 constexpr uint64 QPOOL_MAX_IPO_HOLDINGS_PER_POOL = 8;
-constexpr uint64 QPOOL_MAX_SOURCES               = 16384;
+// Shared tables: pools x quota. Proposals: at most one live proposal per (member, pool) (Propose).
+constexpr uint64 QPOOL_MAX_CONTRIBUTIONS         = QPOOL_MAX_POOLS * QPOOL_MAX_CONTRIBUTORS_PER_POOL;
+constexpr uint64 QPOOL_MAX_PROPOSALS             = QPOOL_MAX_CONTRIBUTIONS;
+constexpr uint64 QPOOL_MAX_OWNERSHIP             = QPOOL_MAX_POOLS * QPOOL_MAX_OWNERSHIP_PER_POOL;
+constexpr uint64 QPOOL_MAX_VOTES                 = QPOOL_MAX_POOLS * QPOOL_MAX_VOTES_PER_POOL;
+constexpr uint64 QPOOL_MAX_OFFERS                = QPOOL_MAX_POOLS * QPOOL_MAX_OFFERS_PER_POOL;
+constexpr uint64 QPOOL_MAX_ADMITTED              = QPOOL_MAX_POOLS * QPOOL_MAX_ADMITTED_PER_POOL;
+// Dividend ledgers: one per (payer, token) or paying contract, shared by every pool holding it.
+constexpr uint64 QPOOL_MAX_SOURCES               = 2048;
 // Soft cap keeps the HashMap fast: no new payer above 75% fill.
-constexpr uint64 QPOOL_SOURCE_SOFT_CAP           = QPOOL_MAX_SOURCES - (QPOOL_MAX_SOURCES >> 2); // 12288
+constexpr uint64 QPOOL_SOURCE_SOFT_CAP           = QPOOL_MAX_SOURCES - (QPOOL_MAX_SOURCES >> 2);
+// Declared token payers (RegisterDividendPayer); independent of whether QPOOL holds the token.
+constexpr uint64 QPOOL_MAX_PAYER_DECLARATIONS    = 2048;
 // A plain incoming transfer carries only sourceId -- never an assetName (fixed
 // system struct) -- so recognising it needs a cheap, bounded lookup rather than
 // scanning all MAX_SOURCES ledgers. Real payers rarely manage more than a
 // handful of distinct dividend-paying tokens at once; 8 is generous headroom.
 constexpr uint64 QPOOL_MAX_TOKENS_PER_PAYER      = 8;
-// Matches the core's bidInContractIPO limits exactly (audit C001).
+// Matches the core's bidInContractIPO limits exactly.
 constexpr uint64 QPOOL_IPO_MAX_QUANTITY          = NUMBER_OF_COMPUTORS;                              // 676 slots in an IPO book
 constexpr uint64 QPOOL_IPO_MAX_PRICE             = div<uint64>(MAX_AMOUNT, NUMBER_OF_COMPUTORS); // MAX_AMOUNT / 676 per share
 static_assert(QPOOL_IPO_MAX_PRICE * QPOOL_IPO_MAX_QUANTITY <= uint64(MAX_AMOUNT));   // cost stays in QU range
@@ -55,14 +62,8 @@ static_assert((QPOOL_MAX_OFFERS & (QPOOL_MAX_OFFERS - 1)) == 0);
 static_assert((QPOOL_MAX_SOURCES & (QPOOL_MAX_SOURCES - 1)) == 0);
 static_assert(QPOOL_SOURCE_SOFT_CAP < QPOOL_MAX_SOURCES);
 static_assert((QPOOL_MAX_CONTRIBUTORS_PER_POOL & (QPOOL_MAX_CONTRIBUTORS_PER_POOL - 1)) == 0);
-// Shared tables sized pools x quota: no pool starves another.
-static_assert(QPOOL_MAX_CONTRIBUTIONS == QPOOL_MAX_POOLS * QPOOL_MAX_CONTRIBUTORS_PER_POOL);
-static_assert(QPOOL_MAX_PROPOSALS == QPOOL_MAX_CONTRIBUTIONS);
-static_assert(QPOOL_MAX_HOLDINGS == QPOOL_MAX_POOLS * QPOOL_MAX_HOLDINGS_PER_POOL);
-static_assert(QPOOL_MAX_OFFERS == QPOOL_MAX_POOLS * QPOOL_MAX_OFFERS_PER_POOL);
-static_assert(QPOOL_MAX_ADMITTED == QPOOL_MAX_POOLS * QPOOL_MAX_ADMITTED_PER_POOL);
-static_assert(QPOOL_MAX_OWNERSHIP == QPOOL_MAX_POOLS * QPOOL_MAX_OWNERSHIP_PER_POOL);
-static_assert(QPOOL_MAX_POOLS * QPOOL_MAX_VOTES_PER_POOL <= QPOOL_MAX_OWNERSHIP);   // votes table is sized QPOOL_MAX_OWNERSHIP
+static_assert((QPOOL_MAX_VOTES & (QPOOL_MAX_VOTES - 1)) == 0);
+static_assert((QPOOL_MAX_PAYER_DECLARATIONS & (QPOOL_MAX_PAYER_DECLARATIONS - 1)) == 0);
 static_assert((QPOOL_MAX_ADMITTED & (QPOOL_MAX_ADMITTED - 1)) == 0);
 static_assert(QPOOL_MAX_DEPOSITS_PER_POOL < QPOOL_MAX_HOLDINGS_PER_POOL);        // keeps slots for acquisitions
 static_assert(QPOOL_MAX_IPO_HOLDINGS_PER_POOL <= QPOOL_MAX_HOLDINGS_PER_POOL - QPOOL_MAX_DEPOSITS_PER_POOL);   // and for every IPO bid
@@ -73,12 +74,11 @@ static_assert(QPOOL_MAX_OFFERS_PER_POOL <= QPOOL_MAX_OWNERSHIP_PER_POOL);
 // Live bid prices per IPO holding; a new 17th price is refused.
 constexpr uint64 QPOOL_MAX_IPO_BIDS              = 16;
 static_assert((QPOOL_MAX_IPO_BIDS & (QPOOL_MAX_IPO_BIDS - 1)) == 0);
-constexpr uint64 QPOOL_MAX_IPO_HOLDINGS          = 2048;
+constexpr uint64 QPOOL_MAX_IPO_HOLDINGS          = 512;
 static_assert((QPOOL_MAX_IPO_HOLDINGS & (QPOOL_MAX_IPO_HOLDINGS - 1)) == 0);
 static_assert(QPOOL_MAX_IPO_HOLDINGS <= QPOOL_MAX_HOLDINGS);
 constexpr uint64 QPOOL_MAX_IPO_PRICES            = QPOOL_MAX_IPO_HOLDINGS * QPOOL_MAX_IPO_BIDS;
 static_assert((QPOOL_MAX_IPO_PRICES & (QPOOL_MAX_IPO_PRICES - 1)) == 0);
-static_assert(QPOOL_MAX_IPO_PRICES == QPOOL_MAX_IPO_HOLDINGS * QPOOL_MAX_IPO_BIDS);
 // Live IPO targets at once; bounds END_EPOCH's per-tick work.
 constexpr uint64 QPOOL_MAX_IPO_TARGETS           = 8;
 static_assert(QPOOL_MAX_IPO_HOLDINGS_PER_POOL >= QPOOL_MAX_IPO_TARGETS);     // one holding per live IPO target
@@ -89,47 +89,23 @@ static_assert((QPOOL_MAX_IPO_SEATS & (QPOOL_MAX_IPO_SEATS - 1)) == 0);
 static_assert(QPOOL_MAX_IPO_SEATS * 4 >= QPOOL_MAX_IPO_TARGETS * NUMBER_OF_COMPUTORS * 5);
 
 // ---- Timing ----
-// Both constants below are environment-specific and must be re-verified
-// against real measurements before a non-testnet deploy -- they are
-// estimates, not protocol guarantees (Qubic's tick rate is consensus-paced,
-// not fixed).
-// Real network estimate: ~1 tick/sec, ~1 week/epoch. Verify both against the
-// live network before relying on this for an actual mainnet deploy.
-constexpr uint64 QPOOL_TICKS_PER_HOUR        = 3600;              // 1 tick/sec * 3600 sec/hour
-// Mainnet runs slower than 1 tick/sec: epoch 242 was 510,000 ticks. The estimate stays below that so
-// the vote/execute windows (fractions of it) end well inside a real epoch.
+// Ticks per epoch, an estimate: mainnet runs slower than 1 tick/sec (epoch 242 was 510,000 ticks). It
+// stays below that so the windows, which are fractions of it, end well inside a real epoch.
 constexpr uint64 QPOOL_EPOCH_TICKS_ESTIMATE  = 500000ULL;
-// Vote/execute windows are a FRACTION OF AN EPOCH, not an absolute duration --
-// this is what makes the same formula correct on both a 10-minute testnet
-// epoch and a 1-week mainnet epoch without hand-tuning per environment.
-// BUY_IPO's windows are a hard constraint either way: the IPO target itself
-// only takes bids for exactly one epoch (END_EPOCH snapshots it the moment
-// the epoch turns over -- a cycle that runs long doesn't get more time, it
-// just finds the IPO already gone), so IPO_VOTE_WINDOW + IPO_EXECUTE_WINDOW
-// must stay comfortably under one epoch. 1/4 + 1/4 leaves half the epoch as
-// buffer. Non-IPO proposals aren't actually bound by the epoch clock, but
-// reuse the same fraction anyway -- on a real mainnet epoch that's still
-// days per window (plenty for real voting/execution), and it's one fewer
-// thing to independently tune.
-constexpr uint64 QPOOL_VOTE_WINDOW      = div<uint64>(QPOOL_EPOCH_TICKS_ESTIMATE, 4ULL);
-constexpr uint64 QPOOL_EXECUTE_WINDOW   = div<uint64>(QPOOL_EPOCH_TICKS_ESTIMATE, 4ULL);
-constexpr uint64 QPOOL_IPO_VOTE_WINDOW     = div<uint64>(QPOOL_EPOCH_TICKS_ESTIMATE, 4ULL);
-constexpr uint64 QPOOL_IPO_EXECUTE_WINDOW  = div<uint64>(QPOOL_EPOCH_TICKS_ESTIMATE, 4ULL);
+// Every proposal is voted for a quarter epoch and may be executed in the next quarter. BUY_IPO needs
+// that: an IPO takes bids for exactly one epoch, so vote + execute must fit inside it.
+constexpr uint64 QPOOL_VOTE_WINDOW       = div<uint64>(QPOOL_EPOCH_TICKS_ESTIMATE, 4ULL);
+constexpr uint64 QPOOL_EXECUTE_WINDOW    = div<uint64>(QPOOL_EPOCH_TICKS_ESTIMATE, 4ULL);
 constexpr uint64 QPOOL_PROPOSAL_LIFETIME = QPOOL_VOTE_WINDOW + QPOOL_EXECUTE_WINDOW;
-constexpr uint64 QPOOL_IPO_PROPOSAL_LIFETIME = QPOOL_IPO_VOTE_WINDOW + QPOOL_IPO_EXECUTE_WINDOW;
-static_assert(QPOOL_IPO_VOTE_WINDOW <= QPOOL_VOTE_WINDOW);
-static_assert(QPOOL_IPO_PROPOSAL_LIFETIME < QPOOL_EPOCH_TICKS_ESTIMATE);   // IPO vote+execute must fit inside one epoch
-// Anyone may cancel a resting QX bid past this age. Unlike the windows
-// above, this genuinely is a fixed real-world duration (3 days) regardless
-// of epoch length, so it uses TICKS_PER_HOUR (a real hour conversion), not
-// the epoch fraction.
-constexpr uint64 QPOOL_QX_BID_MAX_AGE_TICKS = 72 * QPOOL_TICKS_PER_HOUR;   // 3 days
+static_assert(QPOOL_PROPOSAL_LIFETIME < QPOOL_EPOCH_TICKS_ESTIMATE);
+// Anyone may cancel a resting QX order of QPOOL older than this (about 3 days at 1 tick/sec).
+constexpr uint64 QPOOL_QX_ORDER_MAX_AGE_TICKS = 259200ULL;
 // Resting QX bids per ledger; a full ledger refuses BUY_QX.
-constexpr uint64 QPOOL_MAX_QX_BIDS_PER_LEDGER = 32;
-static_assert((QPOOL_MAX_QX_BIDS_PER_LEDGER & (QPOOL_MAX_QX_BIDS_PER_LEDGER - 1)) == 0);
+constexpr uint64 QPOOL_MAX_QX_ORDERS_PER_LEDGER = 16;
+static_assert((QPOOL_MAX_QX_ORDERS_PER_LEDGER & (QPOOL_MAX_QX_ORDERS_PER_LEDGER - 1)) == 0);
 // One pool can't take a whole side of a ledger.
 constexpr uint64 QPOOL_MAX_QX_ORDERS_PER_POOL_PER_SIDE = 12;
-static_assert(QPOOL_MAX_QX_ORDERS_PER_POOL_PER_SIDE <= QPOOL_MAX_QX_BIDS_PER_LEDGER);
+static_assert(QPOOL_MAX_QX_ORDERS_PER_POOL_PER_SIDE <= QPOOL_MAX_QX_ORDERS_PER_LEDGER);
 constexpr uint64 QPOOL_QX_READ_PAGES = 5;
 constexpr uint64 QPOOL_MAX_RESTING_ASKS = 1024;
 constexpr uint64 QPOOL_MAX_RESTING_BIDS = 1024;
@@ -149,14 +125,22 @@ constexpr uint64 QPOOL_CREATE_POOL_FEE_QPAY = 10000ULL;
 // Charged once per (address, pool) on first join via Contribute,
 // BuyPosition, or DepositHoldingAsset (creator exempt -- see EnsureMember).
 // Stops sybil-flooding a roster, same as CREATE_POOL_FEE stops pool spam.
-// 25,000 QU (D8): full roster costs 6.4M QU, one pool.
+// 25,000 QU: filling one pool's roster costs 1.6M QU.
 constexpr uint64 QPOOL_JOIN_FEE         = 25000ULL;
-// FREE: a payout fee already taxes performing pools; no double-dip.
-// Spam capped structurally: one live proposal per member per pool.
-constexpr uint64 QPOOL_PROPOSAL_FEE     = 0ULL;
+// Every state-changing procedure that is not paid otherwise (Propose, Vote, Execute, ClaimPayout, ...)
+// takes this invocation reward and burns it into QPOOL's execution-fee reserve, also when the call is
+// refused. Each such call can change the state, and the node charges QPOOL for its execution time and
+// the state digest; a free call would let anyone drain the reserve.
+constexpr sint64 QPOOL_ACTION_FEE       = 1000LL;
+// Smallest TOKEN dividend QPOOL books (plain transfer or PayDividend). A smaller plain transfer from a
+// wallet is handed back and anything else smaller is left untouched, so dust can't force state writes.
+constexpr uint64 QPOOL_MIN_DIVIDEND     = 1000ULL;
+// While QPOOL's execution-fee reserve is below this, END_EPOCH burns the shareholder part of revenue
+// into the reserve instead of distributing it (up to what is missing).
+constexpr sint64 QPOOL_FEE_RESERVE_TARGET = 1000000000LL;
 
 // ---- Running (management) fee -------------------------------------------
-// Skimmed off every payout (dividends, sales, allocations) pre-distribution.
+// Skimmed off every payout (dividends, sales) pre-distribution.
 // Not flat per-epoch like MSVAULT, which wipes unpayable vaults.
 // Self-funding: never touches principal, only charges on real earnings.
 constexpr uint64 QPOOL_MANAGEMENT_PERMILLE = 10; // 1.0% of each payout
@@ -180,13 +164,11 @@ constexpr uint16 QPOOL_QTREAT_CONTRACT_INDEX = 30;
 // QDOGE: Dark Horse Pools token, traded on QSWAP.
 constexpr uint64 QPOOL_QDOGE_ASSET_NAME = 297549120593ULL;
 // QPAYHUB: real contract, real mainnet index 29 (verified against qubic/core main @ 2026-10-28).
-// Replaces the old TEST-ONLY QPayhubStub.h substitution; no stub needed now that upstream exists.
 constexpr uint16 QPOOL_QPAYHUB_CONTRACT_INDEX = 29;
-// ---- QPAY buy-and-burn (owner decisions) ----
+// ---- QPAY buy-and-burn ----
 // Token: issuer QPAYNOWSWZMGHFEAEVJXGZAVSHABAZDDBDIHTEBOPCOGHRGBCYCUZOHCVLXG, name QPAY (1497452625, QPAYHUB's own).
-// Only limit is price ceiling; walks QX's lowest asks first.
-// No spend cap: whole pot spent while asks clear ceiling.
-// One inflated ask under the ceiling can take entire pot.
+// Walks QX's lowest asks up to the price ceiling, at most QPAY_MAX_LEVELS price levels per call and
+// QPAY_MAX_SPEND_PER_EPOCH QU per epoch.
 constexpr uint64 QPOOL_QPAY_ASSET_NAME = 1497452625ULL;
 constexpr uint64 QPOOL_QPAY_MAX_PRICE  = 10000ULL;
 constexpr uint64 QPOOL_QPAY_MAX_LEVELS = 8;               // price levels bought per call; rest of the pot waits
@@ -214,8 +196,7 @@ constexpr uint64 QPOOL_KIND_BUY_QX      = 2; // bid on QX; unfilled rests, Cance
 constexpr uint64 QPOOL_KIND_BUY_IPO     = 3; // bid in a contract IPO
 constexpr uint64 QPOOL_KIND_SELL_QSWAP  = 4; // atomic swap asset -> QU
 constexpr uint64 QPOOL_KIND_SELL_QX     = 5; // sell now on QX; unfilled rest cancelled, not rested
-// 6 is unused: there is no per-pool unattributed QU to allocate (arrivals carry no pool).
-constexpr uint64 QPOOL_KIND_SELL_QX_LIMIT = 7; // K8.3: limit sell; bids fill now, rest rests (CancelQxAsk)
+constexpr uint64 QPOOL_KIND_SELL_QX_LIMIT = 6; // limit sell; bids fill now, rest rests (CancelQxAsk)
 
 // ---- Proposal status ----
 constexpr uint64 QPOOL_PROP_OPEN      = 0;
@@ -249,45 +230,40 @@ constexpr uint32 QPOOL_ERR_NO_OFFER = 15;
 constexpr uint32 QPOOL_ERR_IPO_REJECTED = 16;
 constexpr uint32 QPOOL_ERR_IPO_PRICE_TAKEN = 17;
 constexpr uint32 QPOOL_ERR_IPO_NOT_ACTIVE = 18;
-constexpr uint32 QPOOL_ERR_ABOVE_CEILING = 19;      // unused: BUY_IPO has no ceiling (D1); kept for append-only numbering
-constexpr uint32 QPOOL_ERR_PROPOSAL_PENDING = 20;
-constexpr uint32 QPOOL_ERR_NOT_ADMITTED = 21;
-constexpr uint32 QPOOL_ERR_NOT_AUTHORIZED = 22;
-constexpr uint32 QPOOL_ERR_SOURCE_CONFLICT = 23;    // this payer is already bound to a different asset
-constexpr uint32 QPOOL_ERR_SETTLEMENT_PENDING = 24; // dividends parked awaiting settlement; unsettled IPO seats can't trade
-constexpr uint32 QPOOL_ERR_QX_BID_PENDING = 25;     // BUY_QX: ledger already has max resting bids (CancelQxBid frees one)
-constexpr uint32 QPOOL_ERR_DISABLED = 26;           // unused since KIND_SELL_QX was repaired; kept so numbering stays append-only
-constexpr uint32 QPOOL_ERR_QX_ONLY = 27;            // contract shares sell only through QX, never swap on QSWAP
-constexpr uint32 QPOOL_ERR_CONTRACT_MISMATCH = 28;  // asset name and paying contract's index don't belong together
-constexpr uint32 QPOOL_ERR_CONTRACT_NOT_LIVE = 29;  // paying contract doesn't exist, or is still in its IPO
-constexpr uint32 QPOOL_ERR_NO_FILL = 30;            // SELL_QX: visible bid book can't pay minimum at limit price
-constexpr uint32 QPOOL_ERR_BOOKS_INCONSISTENT = 31; // defence in depth: pool records don't add up; nothing moved
-constexpr uint32 QPOOL_ERR_SEAT_LOCKED = 32;        // seat voting in open SELL proposal; locked until it ends
-constexpr uint32 QPOOL_ERR_DEPOSIT_AFTER_OPEN = 33; // QU deposited after BUY proposal opened gets no vote here
-constexpr uint32 QPOOL_ERR_NAME_UNPROVEN = 34;      // SettleIpo: registry knows name, but QPOOL lacks shares covering seats
-constexpr uint32 QPOOL_ERR_IPO_NO_SNAPSHOT = 35;    // SettleIpo: IPO over but END_EPOCH left no snapshot to settle
-constexpr uint32 QPOOL_ERR_PRICE_TOO_LOW = 36;      // RebidIpo: book full, price doesn't beat the minimum to win
-constexpr uint32 QPOOL_ERR_SEATS_FULL = 37;         // unused: BUY_IPO has no voted quantity; kept for append-only numbering
-// BuyPosition: live state doesn't match what buyer expected (F-02-related guard).
-// Offer's cost units or holding's shares changed since buyer read.
+constexpr uint32 QPOOL_ERR_PROPOSAL_PENDING = 19;
+constexpr uint32 QPOOL_ERR_NOT_ADMITTED = 20;
+constexpr uint32 QPOOL_ERR_NOT_AUTHORIZED = 21;
+constexpr uint32 QPOOL_ERR_SOURCE_CONFLICT = 22;    // this payer is already bound to a different asset
+constexpr uint32 QPOOL_ERR_SETTLEMENT_PENDING = 23; // dividends parked awaiting settlement; unsettled IPO seats can't trade
+constexpr uint32 QPOOL_ERR_QX_BID_PENDING = 24;     // BUY_QX/SELL_QX_LIMIT: the ledger already rests the most orders on that side
+constexpr uint32 QPOOL_ERR_QX_ONLY = 25;            // contract shares sell only through QX, never swap on QSWAP
+constexpr uint32 QPOOL_ERR_CONTRACT_MISMATCH = 26;  // asset name and paying contract's index don't belong together
+constexpr uint32 QPOOL_ERR_CONTRACT_NOT_LIVE = 27;  // paying contract doesn't exist, or is still in its IPO
+constexpr uint32 QPOOL_ERR_NO_FILL = 28;            // SELL_QX: visible bid book can't pay minimum at limit price
+constexpr uint32 QPOOL_ERR_BOOKS_INCONSISTENT = 29; // defence in depth: pool records don't add up; nothing moved
+constexpr uint32 QPOOL_ERR_SEAT_LOCKED = 30;        // seat voting in open SELL proposal; locked until it ends
+constexpr uint32 QPOOL_ERR_DEPOSIT_AFTER_OPEN = 31; // QU deposited after BUY proposal opened gets no vote here
+constexpr uint32 QPOOL_ERR_NAME_UNPROVEN = 32;      // SettleIpo: the ledger is already bound to another share name
+constexpr uint32 QPOOL_ERR_IPO_NO_SNAPSHOT = 33;    // SettleIpo: IPO over but END_EPOCH left no snapshot to settle
+constexpr uint32 QPOOL_ERR_PRICE_TOO_LOW = 34;      // RebidIpo: book full, price doesn't beat the minimum to win
+// BuyPosition: the offer's cost units or the holding's shares changed since the buyer read them.
 // Refunded; nothing written.
-constexpr uint32 QPOOL_ERR_OFFER_CHANGED = 38;
-constexpr uint32 QPOOL_ERR_NOTHING_TO_BUY = 39;      // BuyAndBurnQpay: no QPAY at or below ceiling, or pot empty
-constexpr uint32 QPOOL_ERR_NO_PENDING_BID = 40;      // CancelQxBid: no resting bid -- none placed, or fully filled already
+constexpr uint32 QPOOL_ERR_OFFER_CHANGED = 35;
+constexpr uint32 QPOOL_ERR_NOTHING_TO_BUY = 36;      // BuyAndBurnQpay: no QPAY at or below ceiling, or pot empty
+constexpr uint32 QPOOL_ERR_NO_PENDING_BID = 37;      // CancelQxBid: no resting bid -- none placed, or fully filled already
 // Registry has no (index, name) pair yet for the contract.
 // SettleIpo: retry next epoch once BEGIN_EPOCH pairs the name.
 // Otherwise: purchase or deposit whose name never paired to index.
-constexpr uint32 QPOOL_ERR_NAME_PENDING = 41;
-constexpr uint32 QPOOL_ERR_QX_SIDE_BUSY = 42;        // unused since K8.4: bids+asks rest together now; append-only numbering
-constexpr uint32 QPOOL_ERR_NO_PENDING_ASK = 43;      // CancelQxAsk: no resting ask -- none placed, or fully sold already
-constexpr uint32 QPOOL_ERR_SELF_CROSS = 44;          // K8.4: BUY_QX priced at/above QPOOL's own lowest ask would self-trade
-constexpr uint32 QPOOL_ERR_POOL_SLOTS = 45;          // K8.4: pool already holds max resting orders for this side
-constexpr uint32 QPOOL_ERR_DUPLICATE_NAME = 46;      // CreatePool: another active pool already has this exact name
-constexpr uint32 QPOOL_ERR_ALREADY_MEMBER = 47;      // JoinPool: invocator already has a Contribution row in this pool
-constexpr uint32 QPOOL_ERR_OFFERS_PENDING = 48;      // RescaleHolding: cancel every open offer on this holding first
-constexpr uint32 QPOOL_ERR_PAYER_LOCKED = 49;        // RegisterDividendPayer: QPOOL holds this token; its payer can't change now
-constexpr uint32 QPOOL_ERR_PROPOSAL_OPEN = 50;       // RescaleHolding: a proposal on this holding is still open or passed
-constexpr uint32 QPOOL_ERR_IPO_TARGET_BUSY = 51;     // BUY_IPO: QPOOL already bids in another contract's IPO this epoch
+constexpr uint32 QPOOL_ERR_NAME_PENDING = 38;
+constexpr uint32 QPOOL_ERR_NO_PENDING_ASK = 39;      // CancelQxAsk: no resting ask -- none placed, or fully sold already
+constexpr uint32 QPOOL_ERR_SELF_CROSS = 40;          // BUY_QX priced at/above QPOOL's own lowest ask would self-trade
+constexpr uint32 QPOOL_ERR_POOL_SLOTS = 41;          // pool already holds max resting orders for this side
+constexpr uint32 QPOOL_ERR_DUPLICATE_NAME = 42;      // CreatePool: another active pool already has this exact name
+constexpr uint32 QPOOL_ERR_ALREADY_MEMBER = 43;      // JoinPool: invocator already has a Contribution row in this pool
+constexpr uint32 QPOOL_ERR_OFFERS_PENDING = 44;      // RescaleHolding: cancel every open offer on this holding first
+constexpr uint32 QPOOL_ERR_PAYER_LOCKED = 45;        // RegisterDividendPayer: QPOOL holds this token; its payer can't change now
+constexpr uint32 QPOOL_ERR_PROPOSAL_OPEN = 46;       // RescaleHolding: a SELL proposal on this holding may still be voted or executed
+constexpr uint32 QPOOL_ERR_IPO_TARGET_BUSY = 47;     // BUY_IPO: QPOOL already bids in another contract's IPO this epoch
 
 // ---- Dividend source kinds ----
 constexpr uint64 QPOOL_SOURCE_TOKEN    = 0; // QU sent by the asset's issuer (standardTransaction / qpiTransfer)
@@ -326,7 +302,7 @@ static_assert((QPOOL_NAME_QUEUE_CAP & (QPOOL_NAME_QUEUE_CAP - 1)) == 0);
 constexpr uint64 QPOOL_NAME_WALK_MAX     = QPOOL_MAX_CONTRACT_INDEX + 1;
 constexpr uint64 QPOOL_NAME_HOLDERS_MAX  = 1024;
 static_assert(QPOOL_NAME_HOLDERS_MAX > NUMBER_OF_COMPUTORS);
-// K8.5: two+ queued books can share a fingerprint without coincidence.
+// Two or more queued books can share a fingerprint without coincidence.
 // Same bidder(s) winning every slot of 2+ targets ending one epoch
 // makes identical bidder multisets -- indistinguishable twins where
 // any pairing between them is as valid as any other.
@@ -369,11 +345,6 @@ struct QPOOL : public ContractBase
         // ACCESS CONTROL only, not confidentiality -- all state is public.
         // "Private" controls who may JOIN; can't hide who joined.
         uint64 permissioned;
-        // Reserved for a future ZK membership set (planned BN254+Groth16 verifier):
-        // a Merkle proof of inclusion without revealing which member.
-        // Reserved now since resizing StateData later forces a migration.
-        // Zero means unused; the explicit allowlist governs instead.
-        id admissionRoot;
         uint64 active;
         // ---- this pool's usage of the shared tables (see "Per-pool quotas") ----
         // Each counter updates where its row is added or removed, checked
@@ -457,17 +428,15 @@ struct QPOOL : public ContractBase
         // Tick the latest SELL proposal on this holding opened (Propose); 0 = none. RescaleHolding
         // waits out that proposal's lifetime instead of scanning every proposal.
         uint64 lastSellOpenTick;
-        // Resting QX bid: price, tick placed, order number. 0 = none.
+        // Resting QX bid: price, tick placed. 0 = none.
         uint64 qxBidPrice;
         uint64 qxBidTick;
-        uint64 qxSeq;
         // Dividends escrowed for unrecognised fills of this bid.
         uint64 qxEscrow;
-        // Resting QX ask: shares, price, tick, order number, escrow.
+        // Resting QX ask: shares, price, tick, escrow.
         uint64 askShares;
         uint64 askPrice;
         uint64 askTick;
-        uint64 askSeq;
         uint64 askEscrow;
     };
 
@@ -514,20 +483,19 @@ struct QPOOL : public ContractBase
         uint64 unsettled;    // IPO holdings not yet through SettleIpo (CONTRACT kind only)
         uint64 escrow;
         uint64 pendingQx;    // sum(pendingShares) over live QX-bid holdings (TOKEN or CONTRACT kind)
-        // K8.2: QX bids rest in PRIORITY order (qxHold = holding ids).
-        // highest limit price first, ties broken by placement order (Holding::qxSeq).
+        // QX bids rest in PRIORITY order (qxHold = holding ids).
+        // highest limit price first, ties broken by placement order (a new bid goes after equal prices).
         // QX fills highest-price-first; arrivals belong to bids in order (QxWaterfall).
         // pendingQx sums their pendingShares; a bid leaves at 0 (ApplyHolding).
         uint64 qxCount;
-        Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> qxHold;
+        Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> qxHold;
         // Resting asks of this ledger, lowest price first; askTotal sums their shares.
         uint64 askCount;
-        Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> askHold;
+        Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> askHold;
         uint64 askTotal;
         // Escrow for shares the hook couldn't attribute; ResolveUnresolved splits it.
         uint64 unresolved;
         uint128 unresolvedRateX64;
-        uint64 bindEpoch;    // epoch the ledger was created
         // TOKEN: the asset's real issuer (the key's source may be a declared payer). CONTRACT: NULL_ID.
         id issuer;
         // qxArrivals when this ledger's asks were last accounted (or its first ask rested): QX trades
@@ -552,9 +520,9 @@ struct QPOOL : public ContractBase
     // structs that reference them -- DepositHoldingAsset_locals, ApplyHolding_locals --
     // see a complete type.
     struct AddPayerAssetName_input { id payer; uint64 assetName; };
-    struct AddPayerAssetName_output { uint32 returnCode; };
+    typedef NoData AddPayerAssetName_output;
     struct RemovePayerAssetName_input { id payer; uint64 assetName; };
-    struct RemovePayerAssetName_output { uint32 unused; };
+    typedef NoData RemovePayerAssetName_output;
 
     // A token's true identity -- issuer-registered, never an override. Keys
     // dividendPayerRegistry (see RegisterDividendPayer): one declared payer
@@ -595,7 +563,6 @@ struct QPOOL : public ContractBase
         uint64 noWeight;
         uint64 eligibleWeight; // weight snapshot when the vote opened
         uint64 openTick;
-        uint64 passedTick;
         uint64 status;
     };
 
@@ -643,7 +610,6 @@ struct QPOOL : public ContractBase
         uint64 liveValue;
         // 1 once BEGIN_EPOCH has checked the snapshot against what actually happened (ReconcileIpoTarget).
         uint64 reconciled;
-        uint64 wonShares;        // shares QPOOL actually received
     };
 
     struct IpoSeat
@@ -673,10 +639,8 @@ struct QPOOL : public ContractBase
         Array<Pool, QPOOL_MAX_POOLS> pools;
         uint64 poolCount;
 
-        // Flattened member roster: pool p owns [p*256, p*256+256).
+        // Flattened member roster: pool p owns [p * CONTRIBUTORS_PER_POOL, (p + 1) * CONTRIBUTORS_PER_POOL).
         Array<id, QPOOL_MAX_POOLS * QPOOL_MAX_CONTRIBUTORS_PER_POOL> members;
-        // Lowest possibly-free pool slot; everything below is active.
-        uint64 poolFreeHint;
 
         HashMap<ContribKey, Contribution, QPOOL_MAX_CONTRIBUTIONS> contributions;
         // (member, poolId) -> 1 for permissioned pools; unused otherwise.
@@ -690,7 +654,7 @@ struct QPOOL : public ContractBase
         HashMap<OwnKey, Ownership, QPOOL_MAX_OWNERSHIP> ownership;
         Array<Proposal, QPOOL_MAX_PROPOSALS> proposals;
         uint64 proposalCount;
-        HashMap<VoteKey, VoteChoice, QPOOL_MAX_OWNERSHIP> votes;
+        HashMap<VoteKey, VoteChoice, QPOOL_MAX_VOTES> votes;
         HashMap<OfferKey, Offer, QPOOL_MAX_OFFERS> offers;
         // payer -> its asset ledger; never names a holding id.
         HashMap<SourceKey, SourceLedger, QPOOL_MAX_SOURCES> sources;
@@ -702,7 +666,7 @@ struct QPOOL : public ContractBase
         // asset's own issuer (RegisterDividendPayer). Absent means "the
         // issuer pays"; consulted once per NEW holding (DepositHoldingAsset,
         // or Propose/Execute's BUY_QX/BUY_QSWAP), never re-checked afterward.
-        HashMap<AssetKey, PayerEntry, QPOOL_MAX_SOURCES> dividendPayerRegistry;
+        HashMap<AssetKey, PayerEntry, QPOOL_MAX_PAYER_DECLARATIONS> dividendPayerRegistry;
         // Registry: IPO share name -> contract index. Written by BEGIN_EPOCH only.
         HashMap<uint64, uint64, QPOOL_MAX_CONTRACT_NAMES> contractNames;
         // (target, price) -> bidding holding; a price belongs to one holding.
@@ -733,6 +697,8 @@ struct QPOOL : public ContractBase
 
         uint64 pendingRevenue;
         uint64 totalRevenue;
+        // Sale fees revenue couldn't cover when they were paid (ChargeFailedSale); END_EPOCH repays it first.
+        uint64 revenueDeficit;
         uint64 totalManagementFees;
         uint64 totalDistributedToShareholders;
         uint64 totalBurned;
@@ -750,7 +716,7 @@ struct QPOOL : public ContractBase
         uint64 qdogeUnburned;        // QDOGE bought by END_EPOCH and not yet burned; retried next epoch
 
         // ---- name registry: reverse direction, success queue, bookkeeping ----
-        // index -> paired share name; 0 = none. Indices 1-30 are embedded.
+        // index -> paired share name; 0 = none. Indices 1..QPOOL_KNOWN_CONTRACTS are embedded.
         Array<uint64, QPOOL_MAX_CONTRACT_INDEX + 1> indexNames;
         // Indices with a just-ended, full IPO book; drained by BEGIN_EPOCH.
         Array<uint64, QPOOL_NAME_QUEUE_CAP> nameQueue;
@@ -782,9 +748,6 @@ struct QPOOL : public ContractBase
         uint64 autoSettleTotal;      // settled by all passes, lifetime
         uint64 autoSettleCursor;     // next pass's start slot in ipoBids
 
-        // ---- next resting QX bid's order number (Holding::qxSeq) ----
-        uint64 qxSeq;
-
         // ---- resting QX sell orders, all ledgers ----
         uint64 restingAsks;
 
@@ -808,7 +771,7 @@ struct QPOOL : public ContractBase
     struct KnownContractIndex_input { uint64 name; };
     struct KnownContractIndex_output { uint64 index; };
 
-    // Share name of contract index: embedded table (1..30) or registry.
+    // Share name of contract index: embedded table (1..QPOOL_KNOWN_CONTRACTS) or registry.
     // source: 0 none, 1 table, 2 registry. Read-only, safe anywhere.
     struct NameOfIndex_input { uint64 index; };
     struct NameOfIndex_output { uint64 name; uint64 source; };
@@ -833,7 +796,7 @@ struct QPOOL : public ContractBase
         sint64 phase;
     };
 
-    // poolId/price (K8.4) only matter when qxBid=1: bid's pool and limit.
+    // poolId/price only matter when qxBid=1: bid's pool and limit.
     struct CheckSource_input { Asset asset; uint64 ipoContractIndex; uint64 payerIndex; uint64 qxBid; uint64 poolId; uint64 price; id dividendPayer; };
     struct CheckSource_output { uint32 returnCode; };
     struct CheckSource_locals
@@ -841,18 +804,19 @@ struct QPOOL : public ContractBase
         SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
         CheckContractPair_input pIn; CheckContractPair_output pOut;
         Holding o; uint64 i; uint64 cnt;
+        PayerTokenNames list; uint64 listed;
     };
 
     struct SyncMath_input { Holding h; SourceLedger led; };
     struct SyncMath_output { uint128 ppc; uint128 snap; uint128 credited; };
     struct SyncMath_locals { uint128 credit; uint128 room; };
 
-    // Read-only half of SyncHolding (audit C022): holding after pulling its
+    // Read-only half of SyncHolding: holding after pulling its
     // ledger's accrual since last sync; changed=1 if the ledger moved.
     // Writes nothing, so a claim-preview can refuse without dirtying state.
     // key/led only meaningful when changed==1; credited is what synced out.
     struct SyncPreview_input { Holding h; };
-    struct SyncPreview_output { Holding h; uint64 escrow; uint64 changed; uint128 credited; SourceKey key; SourceLedger led; };
+    struct SyncPreview_output { Holding h; uint64 changed; uint128 credited; SourceKey key; SourceLedger led; };
     struct SyncPreview_locals
     {
         SourceKeyOf_input kin; SourceKeyOf_output kout;
@@ -860,7 +824,7 @@ struct QPOOL : public ContractBase
     };
 
     struct SyncHolding_input { uint64 holdingId; Holding h; };
-    struct SyncHolding_output { Holding h; uint64 escrow; };
+    struct SyncHolding_output { Holding h; };
     struct SyncHolding_locals
     {
         SyncPreview_input pIn; SyncPreview_output pOut;
@@ -881,7 +845,7 @@ struct QPOOL : public ContractBase
         uint64 claimEscrow;               // QX-bid holding that just recognised fills: take the source's escrow
         uint64 retire;                    // the holding leaves its source
     };
-    struct ApplyHolding_output { Holding h; uint32 returnCode; };
+    struct ApplyHolding_output { Holding h; };
     struct ApplyHolding_locals
     {
         uint64 qi; uint64 qj; uint64 qfound; uint64 qamt; uint64 qtot;
@@ -899,19 +863,10 @@ struct QPOOL : public ContractBase
     {
         uint32 found; uint64 assetName; uint64 holdings; uint64 recognized; uint64 unsettled;
         uint64 escrow; uint64 pendingQx; uint64 accHigh; uint64 accLow;
-        uint64 qxCount; uint64 askCount; uint64 askTotal;   // K8.3/K8.4 (appended): resting bids listed, resting asks listed, the shares still to sell on the asks
-        uint64 unresolved;                                   // K8.4 (appended): escrow parked because QX could not be read (see ResolveUnresolved)
+        uint64 qxCount; uint64 askCount; uint64 askTotal;   // resting bids listed, resting asks listed, the shares still to sell on the asks
+        uint64 unresolved;                                   // escrow parked because QX could not be read (see ResolveUnresolved)
     };
     struct GetSource_locals { SourceKey key; SourceLedger led; };
-
-    // ---- the window of a proposal kind (private) ----
-    // Vote window and total lifetime (vote+execute) for a proposal kind.
-    // BUY_IPO uses QPOOL_IPO_VOTE_WINDOW, everything else QPOOL_VOTE_WINDOW.
-    // One definition shared by Vote, Tally, ReleaseVotes to stay consistent.
-    // Propose's slot scans use the lifetime constants inline, not calling
-    // this -- a CALL per slot would cost more than scan.
-    struct VoteWindowOf_input { uint64 kind; };
-    struct VoteWindowOf_output { uint64 window; uint64 lifetime; };
 
     // ---- the table of IPO targets (private) ----
     // Where contract `index` sits in ipoTargets (found=1, row); else
@@ -978,7 +933,7 @@ struct QPOOL : public ContractBase
     // baselineDone = 1 once the first BEGIN_EPOCH ran.
     // mismatches = count of quarantined epochs.
     // lastMismatch* = that quarantine's epoch, new names found, indices queued.
-    // For `index`: name (table 1..30 or registry, 0=none), nameSource 0/1/2.
+    // For `index`: name (table 1..QPOOL_KNOWN_CONTRACTS or registry, 0=none), nameSource 0/1/2.
     // For `assetName`: nameState 0=unknown, 1=embedded, 2=paired, 3=known-unpaired.
     struct GetNameRegistry_input { uint64 index; uint64 assetName; };
     struct GetNameRegistry_output
@@ -1000,7 +955,7 @@ struct QPOOL : public ContractBase
     // MAX_OFFERS_PER_POOL quota, so an indexer can loop pool ids instead of
     // replaying the transaction stream.
     // shares[i] is LIVE share count, the same value BuyPosition's expectedShares
-    // needs (F-02), so callers can build a BuyPosition call straight from one row.
+    // needs, so callers can build a BuyPosition call straight from one row.
     struct GetPoolOffers_input { uint64 poolId; };
     struct GetPoolOffers_output
     {
@@ -1034,7 +989,7 @@ struct QPOOL : public ContractBase
     };
 
     // Shares of `asset` QPOOL still has resting on an ask at `price` (reads QX).
-    // K8.3: `total` is resting at ALL prices -- shares QX reserves away
+    // `total` is resting at ALL prices -- shares QX reserves away
     // from AddToAskOrder/TransferShareManagementRights, which only take unreserved shares.
     struct QxAskRest_input { Asset asset; uint64 price; };
     struct QxAskRest_output { uint32 returnCode; uint64 rest; uint64 total; };
@@ -1048,8 +1003,8 @@ struct QPOOL : public ContractBase
     // Mirror for BIDS: shares QX still lists on QPOOL's resting bids
     // (`rest` at `price`, `total` at all prices). QX decides what's filled.
     // A full 256-order window can't be trusted past its edge; reports EXTERNAL_CALL.
-    struct QxBidRest_input { Asset asset; uint64 price; };
-    struct QxBidRest_output { uint32 returnCode; uint64 rest; uint64 total; };
+    struct QxBidRest_input { Asset asset; };
+    struct QxBidRest_output { uint32 returnCode; uint64 total; };
     struct QxBidRest_locals
     {
         QX::EntityBidOrders_input bIn; QX::EntityBidOrders_output bOut;
@@ -1064,12 +1019,12 @@ struct QPOOL : public ContractBase
 
     // Restores globalUnattributed to its pre-call value (see UnparkArrivals).
     struct UnparkArrivals_input { uint64 before; };
-    struct UnparkArrivals_output { uint32 unused; };
+    typedef NoData UnparkArrivals_output;
 
     // Charges what a sale that sold nothing cost to revenue (see ChargeFailedSale).
     struct ChargeFailedSale_input { uint64 balBefore; };
-    struct ChargeFailedSale_output { uint64 charged; };
-    struct ChargeFailedSale_locals { Entity ent; uint64 balAfter; };
+    typedef NoData ChargeFailedSale_output;
+    struct ChargeFailedSale_locals { Entity ent; uint64 balAfter; uint64 charged; uint64 fromRevenue; };
 
     // ---- helpers of the BUY refund accounting (BUY_QX and BUY_QSWAP) ----
 
@@ -1080,21 +1035,21 @@ struct QPOOL : public ContractBase
 
     // Removes a refund from globalUnattributed after it's claimed.
     struct TakeBackRefund_input { uint64 amount; };
-    struct TakeBackRefund_output { uint32 unused; };
+    typedef NoData TakeBackRefund_output;
 
     // ---- resting QX bids: NoteQxBid inserts, QxWaterfall allocates fills ----
     struct NoteQxBid_input { uint64 holdingId; Asset asset; uint64 payerIndex; uint64 price; id dividendPayer; };
-    struct NoteQxBid_output { uint32 unused; };
+    typedef NoData NoteQxBid_output;
     struct NoteQxBid_locals { SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led; Holding o; uint64 pos; uint64 i; };
     struct QxWaterfall_input { SourceLedger led; uint64 unrec; };
-    struct QxWaterfall_output { Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> alloc; };
+    struct QxWaterfall_output { Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> alloc; };
     struct QxWaterfall_locals { Holding o; uint64 i; uint64 left; uint64 take; };
     // Same for asks: sold shares go to askHold, lowest price first.
     struct QxAskWaterfall_input { SourceLedger led; uint64 sold; };
-    struct QxAskWaterfall_output { Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> alloc; };
+    struct QxAskWaterfall_output { Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> alloc; };
     struct QxAskWaterfall_locals { Holding o; uint64 i; uint64 left; uint64 take; };
     struct ApplyAsk_input { uint64 holdingId; uint64 newAsk; uint64 price; };
-    struct ApplyAsk_output { uint32 unused; };
+    typedef NoData ApplyAsk_output;
     struct ApplyAsk_locals
     {
         Holding h; Holding o; SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
@@ -1109,14 +1064,14 @@ struct QPOOL : public ContractBase
         sint64 held; uint64 cap; uint64 unsold; uint64 fills;
     };
     struct ReconcileLedgerQx_input { Asset asset; uint64 payerIndex; uint64 useUnrec; uint64 unrec; id dividendPayer; };
-    struct ReconcileLedgerQx_output { uint32 unused; };
+    typedef NoData ReconcileLedgerQx_output;
     struct ReconcileLedgerQx_locals
     {
         SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
         QxWaterfall_input wIn; QxWaterfall_output wOut;
         BidFills_input bfIn; BidFills_output bfOut;
         ApplyHolding_input apIn; ApplyHolding_output apOut;
-        Holding o; Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> ids; Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> al;
+        Holding o; Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> ids; Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> al;
         uint64 n; uint64 i; uint64 u;
     };
     // Worth of n parked shares at the escrow rate.
@@ -1124,7 +1079,7 @@ struct QPOOL : public ContractBase
     struct ParkWorth_output { uint64 qu; };
     // Splits parked escrow against QX's actual books.
     struct ResolveUnresolved_input { Asset asset; uint64 payerIndex; id dividendPayer; };
-    struct ResolveUnresolved_output { uint32 unused; };
+    typedef NoData ResolveUnresolved_output;
     struct ResolveUnresolved_locals
     {
         SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
@@ -1136,16 +1091,16 @@ struct QPOOL : public ContractBase
     };
     // Credits a ledger's sold asks.
     struct ReconcileLedgerAsks_input { Asset asset; uint64 payerIndex; id dividendPayer; };
-    struct ReconcileLedgerAsks_output { uint32 unused; };
+    typedef NoData ReconcileLedgerAsks_output;
     struct ReconcileLedgerAsks_locals
     {
         SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
         QxAskWaterfall_input wIn; QxAskWaterfall_output wOut;
         ApplyHolding_input apIn; ApplyHolding_output apOut;
-        Holding o; Holding o2; Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> ids; Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> al;
+        Holding o; Holding o2; Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> ids; Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> al;
         ApplyAsk_input aaIn; ApplyAsk_output aaOut; CreditProceeds_input crIn; CreditProceeds_output crOut;
         QX::Fees_input fIn; QX::Fees_output fOut;
-        Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> gross; Array<uint64, QPOOL_MAX_QX_BIDS_PER_LEDGER> give;
+        Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> gross; Array<uint64, QPOOL_MAX_QX_ORDERS_PER_LEDGER> give;
         uint64 n; uint64 i; uint64 u;
         uint64 tradeFee; uint64 lv; uint64 j; uint64 lg; uint64 lfee; uint64 lnet; uint64 lgiven; uint64 lfirst; uint64 lfirstSet; uint64 part; uint64 endLevel;
         uint64 potLeft; uint64 takeFromPot; uint64 hid;
@@ -1166,23 +1121,22 @@ struct QPOOL : public ContractBase
 
     // fee charged only on real joins; pool is the fresh, persisted copy.
     struct EnsureMember_input { uint64 poolId; id member; uint64 fee; };
-    struct EnsureMember_output { uint32 returnCode; uint64 isNew; Pool pool; };
+    struct EnsureMember_output { uint32 returnCode; Pool pool; };
     struct EnsureMember_locals { ContribKey key; Contribution c; Pool pool; };
 
     // ---- end of a vote: deletes rows, lifts locks, exactly once each ----
     // which: 0 = every row, 1 = NO rows only (YES rows wait for Execute).
     struct ReleaseVotes_input { uint64 slot; uint64 poolId; uint64 kind; uint64 openTick; uint64 which; };
-    struct ReleaseVotes_output { uint64 released; };
+    typedef NoData ReleaseVotes_output;
     struct ReleaseVotes_locals
     {
-        Pool pool; uint64 base; uint64 j; uint64 voteEnd;
+        Pool pool; uint64 base; uint64 j; uint64 voteEnd; uint64 released;
         VoteKey vk; VoteChoice v; ContribKey ck; Contribution c;
-        VoteWindowOf_input wIn; VoteWindowOf_output wOut;
     };
 
     struct CreatePool_input { uint64 poolName; uint64 permissioned; };
     struct CreatePool_output { uint32 returnCode; uint64 poolId; };
-    struct CreatePool_locals { Pool pool; uint64 i; Asset qpayAsset; sint64 qpayHeld; sint64 xfer; uint64 payInQU; };
+    struct CreatePool_locals { Pool pool; uint64 i; uint64 freeSlot; Asset qpayAsset; sint64 qpayHeld; sint64 xfer; uint64 payInQU; };
 
     struct Contribute_input { uint64 poolId; };
     struct Contribute_output { uint32 returnCode; uint64 uncommitted; };
@@ -1211,8 +1165,8 @@ struct QPOOL : public ContractBase
     struct SetAdmission_output { uint32 returnCode; };
     struct SetAdmission_locals { Pool pool; ContribKey key; };
 
-    // ---- operators (K8.1): the creator and the admins the creator named ----
-    struct IsPoolOperator_input { id creator; id a0; id a1; id a2; id who; };
+    // ---- operators: the creator and the admins the creator named ----
+    struct IsPoolOperator_input { Pool pool; id who; };
     struct IsPoolOperator_output { uint32 yes; };
 
     // SetPoolAdmins: creator replaces up to 3 admins (NULL_ID clears slot).
@@ -1224,7 +1178,7 @@ struct QPOOL : public ContractBase
     struct SetPermissioned_output { uint32 returnCode; };
     struct SetPermissioned_locals { Pool pool; };
 
-    // Closes a never-used pool (id 20); slot can reopen. Creator only.
+    // Closes a pool nobody ever joined; the slot can be reused. Creator only.
     struct CloseEmptyPool_input { uint64 poolId; };
     struct CloseEmptyPool_output { uint32 returnCode; };
     struct CloseEmptyPool_locals { Pool pool; Pool blank; };
@@ -1239,7 +1193,7 @@ struct QPOOL : public ContractBase
     struct Propose_locals
     {
         Pool pool; ContribKey key; Contribution c; Proposal p; Holding h;
-        uint64 i; uint64 weight; uint64 slotStatus; uint64 life;
+        uint64 i; uint64 weight; uint64 slotStatus;
         uint64 contractShares; IpoPriceKey ipoKey;
         CheckSource_input srcIn; CheckSource_output srcOut;
         ReleaseVotes_input rvIn; ReleaseVotes_output rvOut;
@@ -1253,7 +1207,6 @@ struct QPOOL : public ContractBase
     {
         Proposal p; VoteKey vk; ContribKey ck; Contribution c;
         OwnKey ok; Ownership own; uint64 weight; uint64 end; Holding h; Pool pool;
-        VoteWindowOf_input wIn; VoteWindowOf_output wOut;
     };
 
     struct Tally_input { uint64 proposalId; };
@@ -1262,7 +1215,6 @@ struct QPOOL : public ContractBase
     {
         Proposal p; uint64 quorum; uint64 cast;
         ReleaseVotes_input rvIn; ReleaseVotes_output rvOut;
-        VoteWindowOf_input wIn; VoteWindowOf_output wOut;
     };
 
     struct Execute_input { uint64 proposalId; };
@@ -1272,11 +1224,11 @@ struct QPOOL : public ContractBase
     {
         IsPoolOperator_input opIn; IsPoolOperator_output opOut;
         Proposal p; Pool pool; Holding h; ContribKey ck; Contribution c;
-        OwnKey ok; Ownership own; uint128 scaled;
+        OwnKey ok; Ownership own;
         VoteKey vk; VoteChoice voteChoice;
-        uint64 i; uint64 base; uint64 slot; uint64 share; uint64 assigned; uint64 remaining;
-        uint64 newHoldingId; uint64 serial; uint64 hbase; uint64 filled; uint64 sold; uint64 payerIdx;
-        Entity ent; uint64 balBefore; uint64 balAfter; uint64 received; uint64 fee;
+        uint64 i; uint64 base; uint64 share; uint64 assigned; uint64 remaining;
+        uint64 newHoldingId; uint64 serial; uint64 filled; uint64 sold; uint64 payerIdx;
+        Entity ent; uint64 balBefore; uint64 balAfter; uint64 received;
         sint64 rel; sint64 heldBefore; sint64 heldAfter; sint64 ipoResult; sint64 alreadyManaged;
         sint64 managedBySelf;
         CheckSource_input srcIn; CheckSource_output srcOut;
@@ -1307,17 +1259,17 @@ struct QPOOL : public ContractBase
         QX::AddToAskOrder_input qxAskIn; QX::AddToAskOrder_output qxAskOut;
         QX::RemoveFromAskOrder_input qxRemIn; QX::RemoveFromAskOrder_output qxRemOut;
         QxBidBook_input bookIn; QxBidBook_output bookOut;
-        QxAskRest_input restIn; QxAskRest_output restOut; QxBidRest_input restBid; QxBidRest_output restBidOut;
+        QxAskRest_input restIn; QxAskRest_output restOut;
         // Ask reconcile, bid fills, pool's ask-side slot count.
         ReconcileLedgerAsks_input raIn; ReconcileLedgerAsks_output raOut; BidFills_input bfIn; BidFills_output bfOut; Holding ho; uint64 cntSlots;
         CreditProceeds_input crIn; CreditProceeds_output crOut;
         UnparkArrivals_input unpIn; UnparkArrivals_output unpOut;
         ChargeFailedSale_input cfIn; ChargeFailedSale_output cfOut;
         sint64 managedQx; sint64 heldQxBefore; sint64 heldQxAfter;
-        uint64 fromSelf; uint64 fromQswap; uint64 costs; uint64 rest; uint64 gaBefore; uint64 parked;
+        uint64 fromSelf; uint64 fromQswap; uint64 costs; uint64 rest; uint64 gaBefore;
         uint64 placed; uint64 cancelFailed; uint64 askShares; uint64 soldByHeld; uint32 code;
         // SELL_QX_LIMIT: resting part, QX's asks before the call.
-        uint64 resting; uint64 keep; uint64 restBeforeP; uint64 reservedAll; uint64 ledIdx; ApplyAsk_input aaIn; ApplyAsk_output aaOut;
+        uint64 resting; uint64 keep; uint64 restBeforeP; uint64 reservedAll; ApplyAsk_input aaIn; ApplyAsk_output aaOut;
         IpoPriceKey ipoKey; uint64 overspent;
         // BUY_IPO target row and holding's bid list.
         IpoRowOf_input rowIn; IpoRowOf_output rowOut; IpoTarget row; uint64 rowIdx; IpoBids bids;
@@ -1353,7 +1305,7 @@ struct QPOOL : public ContractBase
     struct CancelOffer_output { uint32 returnCode; };
     struct CancelOffer_locals { OfferKey fk; Offer f; Pool pool; };
 
-    // expectedCostUnits/expectedShares must match the live offer exactly (F-02, C033).
+    // expectedCostUnits/expectedShares must match the live offer exactly.
     struct BuyPosition_input { uint64 holdingId; id seller; uint64 expectedCostUnits; uint64 expectedShares; };
     struct BuyPosition_output { uint32 returnCode; uint64 costUnitsBought; };
     struct BuyPosition_locals
@@ -1372,10 +1324,8 @@ struct QPOOL : public ContractBase
     struct ReconcileHolding_output { uint32 returnCode; uint64 shares; uint64 pendingShares; uint64 askShares; };
     struct ReconcileHolding_locals
     {
-        Holding h; sint64 held;
+        Holding h;
         SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
-        ApplyHolding_input apIn; ApplyHolding_output apOut;
-        uint64 unclaimed; uint64 newClaim;
         ReconcileLedgerQx_input rlIn; ReconcileLedgerQx_output rlOut;
         ReconcileLedgerAsks_input raIn; ReconcileLedgerAsks_output raOut;
         ResolveUnresolved_input rsIn; ResolveUnresolved_output rsOut;
@@ -1396,7 +1346,7 @@ struct QPOOL : public ContractBase
     struct RebidIpo_locals
     {
         Pool pool; IsPoolOperator_input opIn; IsPoolOperator_output opOut;
-        Holding h; OwnKey ok; Ownership own; IpoBids bids; IpoBids nb; IpoPriceKey key; IpoTarget row; uint64 rowIdx;
+        Holding h; IpoBids bids; IpoBids nb; IpoPriceKey key; IpoTarget row;
         IpoRowOf_input rowIn; IpoRowOf_output rowOut;
         IpoSeatsNow_input snIn; IpoSeatsNow_output snOut;
         ApplyHolding_input apIn; ApplyHolding_output apOut;
@@ -1424,17 +1374,12 @@ struct QPOOL : public ContractBase
         EnsureMember_input emIn; EnsureMember_output emOut;
         AddPayerAssetName_input addIn; AddPayerAssetName_output addOut; id effectivePayer;
         ResolveDividendPayer_input rdpIn; ResolveDividendPayer_output rdpOut; id resolvedPayer;
-        PayerTokenNames payerNames; uint64 pn; uint64 nameTracked;
     };
 
-    // Reclaims shares a refused deposit left under QPOOL's management (C032).
+    // Reclaims shares a refused deposit left under QPOOL's management.
     struct ReleaseManagedShares_input { Asset asset; uint64 amount; uint64 destinationIndex; };
     struct ReleaseManagedShares_output { uint32 returnCode; uint64 released; uint64 feePaid; uint64 requiredFee; };
     struct ReleaseManagedShares_locals { sint64 managed; sint64 rel; };
-
-
-
-    // id 15 (ReconcileIpo) is deleted and permanently reserved (owner decision D1).
 
     // One IPO holding's settlement; same logic for SettleIpo and BEGIN_EPOCH.
     struct SettleHolding_input { uint64 holdingId; };
@@ -1449,7 +1394,7 @@ struct QPOOL : public ContractBase
         SourceKeyOf_input kin; SourceKeyOf_output kout; SourceLedger led;
         ApplyHolding_input apIn; ApplyHolding_output apOut;
         NameOfIndex_input nameIn; NameOfIndex_output nameOut;
-        uint64 myShare; uint64 proven; IpoPriceKey ipoKey; IpoSeat seat;
+        uint64 myShare; IpoPriceKey ipoKey; IpoSeat seat;
         IpoRowOf_input rowIn; IpoRowOf_output rowOut; IpoTarget row; uint64 rowIdx;
         IpoBids bids; uint64 j; uint64 seatsWon; uint64 spentOnSeats; uint64 valueOfSeats;
         uint64 dropped; uint64 offersDropped; uint64 freed;      // rows/offers removed; whether the slot freed
@@ -1521,7 +1466,7 @@ struct QPOOL : public ContractBase
     };
     struct GetProposal_locals { Proposal p; };
 
-    struct GetStats_input {};
+    typedef NoData GetStats_input;
     struct GetStats_output
     {
         uint64 poolCount; uint64 holdingCount; uint64 proposalCount;
@@ -1537,6 +1482,8 @@ struct QPOOL : public ContractBase
         uint64 restingAsks;      // resting sell orders, all ledgers
         uint64 restingBids;      // resting buy orders, all ledgers
         uint64 totalQtreatDeposited; uint64 totalQdogeSpent; uint64 totalQdogeBought; uint64 totalQdogeBurned;
+        uint64 revenueDeficit;   // sale fees revenue couldn't cover yet; repaid before revenue is paid out
+        uint64 ipoReconcileChanged; uint64 ipoReconcileFallbacks;
     };
     struct GetStats_locals { IpoTarget row; uint64 t; };
 
@@ -1616,7 +1563,14 @@ struct QPOOL : public ContractBase
     struct RegisterDividendPayer_locals { AssetKey key; PayerEntry entry; uint64 hasEntry; SourceKey sk; };
     PUBLIC_PROCEDURE_WITH_LOCALS(RegisterDividendPayer)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.asset.issuer == NULL_ID || input.asset.assetName == 0)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -1653,6 +1607,10 @@ struct QPOOL : public ContractBase
                 if (locals.hasEntry != 0) state.mut().dividendPayerRegistry.removeByKey(locals.key);
                 output.returnCode = QPOOL_OK; return;
             }
+            if (locals.hasEntry != 0 && locals.entry.payer == input.payer)
+            {
+                output.returnCode = QPOOL_OK; return;      // already named (and maybe accepted): no change
+            }
             locals.entry.payer = input.payer;
             locals.entry.accepted = 0;
             if (state.mut().dividendPayerRegistry.set(locals.key, locals.entry) == NULL_INDEX)
@@ -1672,7 +1630,7 @@ struct QPOOL : public ContractBase
         {
             state.mut().dividendPayerRegistry.removeByKey(locals.key);
         }
-        else
+        else if (locals.entry.accepted == 0)
         {
             locals.entry.accepted = 1;
             state.mut().dividendPayerRegistry.set(locals.key, locals.entry);
@@ -1684,14 +1642,10 @@ struct QPOOL : public ContractBase
     // _input/_output are declared earlier, alongside PayerTokenNames.
     struct AddPayerAssetName_locals { PayerTokenNames list; uint64 i; };
 
-    // Registers assetName under payer, if not already present. Refuses outright
-    // (rather than silently deposit-but-never-auto-attribute) once a payer hits
-    // QPOOL_MAX_TOKENS_PER_PAYER -- the depositor should know up front that
-    // this token can't be recognised automatically, not discover it later when
-    // dividends silently never arrive.
+    // Registers assetName under payer, if not already present. CheckSource refuses a new holding
+    // before any capital moves when the payer's list has no room, so a full list is only a guard here.
     PRIVATE_PROCEDURE_WITH_LOCALS(AddPayerAssetName)
     {
-        output.returnCode = QPOOL_OK;
         if (!state.get().payerAssetNames.get(input.payer, locals.list))
         {
             locals.list.count = 0;
@@ -1700,11 +1654,7 @@ struct QPOOL : public ContractBase
         {
             if (locals.list.names.get(locals.i) == input.assetName) return;      // already tracked
         }
-        if (locals.list.count >= QPOOL_MAX_TOKENS_PER_PAYER)
-        {
-            output.returnCode = QPOOL_ERR_CAPACITY;
-            return;
-        }
+        if (locals.list.count >= QPOOL_MAX_TOKENS_PER_PAYER) return;
         locals.list.names.set(locals.list.count, input.assetName);
         locals.list.count++;
         state.mut().payerAssetNames.set(input.payer, locals.list);
@@ -1902,6 +1852,36 @@ struct QPOOL : public ContractBase
             CALL(CheckContractPair, locals.pIn, locals.pOut);
             if (locals.pOut.returnCode != QPOOL_OK) { output.returnCode = locals.pOut.returnCode; return; }
         }
+        // A token must fit in its payer's token list (POST_INCOMING_TRANSFER matches plain transfers by it).
+        // A contract payer pays for one token only: its transfers can't be handed back from inside the
+        // callback, and a contract with a lower index than QPOOL can't call PayDividend.
+        if (locals.kout.key.kind == QPOOL_SOURCE_TOKEN)
+        {
+            locals.listed = 0;
+            locals.list.count = 0;
+            if (state.get().payerAssetNames.get(locals.kout.key.source, locals.list))
+            {
+                for (locals.i = 0; locals.i < locals.list.count && locals.i < QPOOL_MAX_TOKENS_PER_PAYER; locals.i++)
+                {
+                    if (locals.list.names.get(locals.i) == input.asset.assetName) locals.listed = 1;
+                }
+            }
+            else if (state.get().payerAssetNames.population() >= QPOOL_MAX_SOURCES)
+            {
+                output.returnCode = QPOOL_ERR_CAPACITY; return;
+            }
+            if (locals.listed == 0)
+            {
+                if (locals.list.count >= QPOOL_MAX_TOKENS_PER_PAYER)
+                {
+                    output.returnCode = QPOOL_ERR_CAPACITY; return;
+                }
+                if (locals.list.count > 0 && qpi.isContractId(locals.kout.key.source))
+                {
+                    output.returnCode = QPOOL_ERR_SOURCE_CONFLICT; return;
+                }
+            }
+        }
         if (state.get().sources.get(locals.kout.key, locals.led))
         {
             // One payer, one asset. CONTRACT sources stay unbound until settlement.
@@ -1937,7 +1917,7 @@ struct QPOOL : public ContractBase
                 }
             }
             // Several QX bids may rest per ledger, bounded by cap.
-            if (input.qxBid != 0 && locals.led.qxCount >= QPOOL_MAX_QX_BIDS_PER_LEDGER)
+            if (input.qxBid != 0 && locals.led.qxCount >= QPOOL_MAX_QX_ORDERS_PER_LEDGER)
             {
                 output.returnCode = QPOOL_ERR_QX_BID_PENDING; return;
             }
@@ -1949,7 +1929,7 @@ struct QPOOL : public ContractBase
             {
                 // One pool holds at most this many bid-side places.
                 locals.cnt = 0;
-                for (locals.i = 0; locals.i < locals.led.qxCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+                for (locals.i = 0; locals.i < locals.led.qxCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
                 {
                     locals.o = state.get().holdings.get(locals.led.qxHold.get(locals.i));
                     if (locals.o.poolId == input.poolId) locals.cnt = locals.cnt + 1;
@@ -2007,7 +1987,6 @@ struct QPOOL : public ContractBase
     PRIVATE_FUNCTION_WITH_LOCALS(SyncPreview)
     {
         output.h = input.h;
-        output.escrow = 0;
         output.changed = 0;
         output.credited = uint128(0, 0);
         locals.kin.asset = input.h.asset;
@@ -2018,7 +1997,6 @@ struct QPOOL : public ContractBase
         if (locals.kout.valid == 0) return;
         if (!state.get().sources.get(locals.kout.key, output.led)) return;
         output.key = locals.kout.key;
-        output.escrow = output.led.escrow;
         locals.mIn.h = input.h;
         locals.mIn.led = output.led;
         CALL(SyncMath, locals.mIn, locals.mOut);
@@ -2030,13 +2008,12 @@ struct QPOOL : public ContractBase
         output.changed = (locals.mOut.snap == input.h.srcSnapX64) ? 0 : 1;
     }
 
-    // Persists holding+ledger together; no-op if nothing accrued (C022, D23).
+    // Persists holding+ledger together; no-op if nothing accrued.
     PRIVATE_PROCEDURE_WITH_LOCALS(SyncHolding)
     {
         locals.pIn.h = input.h;
         CALL(SyncPreview, locals.pIn, locals.pOut);
         output.h = locals.pOut.h;
-        output.escrow = locals.pOut.escrow;
         if (locals.pOut.changed == 0) return;
         if (locals.pOut.credited > uint128(0, 0))
         {
@@ -2064,7 +2041,6 @@ struct QPOOL : public ContractBase
         {
             // IPO sources bind at first settlement; TOKEN/bought/deposited bind immediately.
             locals.led.assetName = (input.h.ipoContractIndex != 0) ? 0 : input.h.asset.assetName;
-            locals.led.bindEpoch = qpi.epoch();
             locals.led.issuer = (locals.kout.key.kind == QPOOL_SOURCE_TOKEN) ? input.h.asset.issuer : NULL_ID;
         }
         else if (locals.kout.key.kind == QPOOL_SOURCE_TOKEN)
@@ -2104,8 +2080,7 @@ struct QPOOL : public ContractBase
     // Choke point for every shares/pendingShares change, settlement, and retirement.
     PRIVATE_PROCEDURE_WITH_LOCALS(ApplyHolding)
     {
-        output.returnCode = QPOOL_OK;
-        // retire always zeroes shares (C038): a gone holding keeps none recognised.
+        // retire always zeroes shares: a gone holding keeps none recognised.
         locals.newShares = (input.retire != 0) ? 0 : input.newShares;
         locals.sIn.holdingId = input.holdingId;
         locals.sIn.h = input.h;
@@ -2125,7 +2100,7 @@ struct QPOOL : public ContractBase
             if (input.markSettled != 0) output.h.ipoSettled = 1;
             if (input.retire != 0) output.h.active = 0;
             state.mut().holdings.set(input.holdingId, output.h);
-            output.returnCode = QPOOL_ERR_NOT_FOUND; return;
+            return;
         }
 
         locals.led.recognized = (locals.led.recognized > output.h.shares)
@@ -2157,7 +2132,6 @@ struct QPOOL : public ContractBase
             {
                 output.h.qxBidPrice = 0;
                 output.h.qxBidTick = 0;
-                output.h.qxSeq = 0;
             }
         }
         output.h.shares = locals.newShares;
@@ -2179,23 +2153,37 @@ struct QPOOL : public ContractBase
         }
         output.h.srcSnapX64 = locals.led.accX64;
 
-        // CONTRACT escrow: IPOs first, then this holding's own QX fill.
+        // Escrow earmarked to this holding's own QX orders (CONTRACT: only once no IPO holding is unsettled).
+        // Claimed when the caller says so, and whenever the holding no longer rests any order or retires:
+        // an earmark with no order behind it would otherwise stay in escrow forever and block every sale
+        // of the asset (HoldingEscrow). A holding without owners passes it to the asset's other holders.
         locals.qtot = sadd(output.h.qxEscrow, output.h.askEscrow);
-        if (input.claimEscrow != 0 && locals.qtot > 0 && output.h.costBasis > 0
+        if (locals.qtot > 0
+            && (input.claimEscrow != 0 || input.retire != 0
+                || (output.h.ipoContractIndex == 0 && input.newPending == 0 && output.h.askShares == 0))
             && (locals.kout.key.kind == QPOOL_SOURCE_TOKEN || locals.led.unsettled == 0))
         {
             locals.qamt = (locals.qtot < locals.led.escrow) ? locals.qtot : locals.led.escrow;
-            if (locals.qamt > 0)
+            locals.scaled.high = locals.qamt;
+            locals.scaled.low = 0;
+            if (locals.qamt > 0 && output.h.costBasis > 0)
             {
-                locals.scaled.high = locals.qamt;
-                locals.scaled.low = 0;
                 output.h.payoutPerCostX64 = output.h.payoutPerCostX64
                     + div(locals.scaled, (uint128)output.h.costBasis);
                 output.h.totalPayouts = sadd(output.h.totalPayouts, locals.qamt);
-                state.mut().dividendEscrowTotal = (state.get().dividendEscrowTotal > locals.qamt)
-                    ? state.get().dividendEscrowTotal - locals.qamt : 0;
-                locals.led.escrow = locals.led.escrow - locals.qamt;
             }
+            else if (locals.qamt > 0 && locals.led.recognized > 0)
+            {
+                locals.led.accX64 = locals.led.accX64 + div(locals.scaled, (uint128)locals.led.recognized);
+                locals.led.accruedX64 = locals.led.accruedX64 + locals.scaled;
+            }
+            else
+            {
+                locals.qamt = 0;      // nobody to pay: stays in escrow (swept with the ledger)
+            }
+            state.mut().dividendEscrowTotal = (state.get().dividendEscrowTotal > locals.qamt)
+                ? state.get().dividendEscrowTotal - locals.qamt : 0;
+            locals.led.escrow = locals.led.escrow - locals.qamt;
             output.h.qxEscrow = 0;
             output.h.askEscrow = 0;
         }
@@ -2225,7 +2213,7 @@ struct QPOOL : public ContractBase
                 state.mut().totalPayoutsDistributed = (state.get().totalPayoutsDistributed > locals.led.escrow)
                     ? state.get().totalPayoutsDistributed - locals.led.escrow : 0;
             }
-            // Uncredited dividend dust also becomes revenue (C038).
+            // Uncredited dividend dust also becomes revenue.
             if (locals.led.accruedX64 > locals.led.creditedX64)
             {
                 locals.rem = locals.led.accruedX64 - locals.led.creditedX64;
@@ -2332,7 +2320,6 @@ struct QPOOL : public ContractBase
     PRIVATE_FUNCTION_WITH_LOCALS(QxBidRest)
     {
         output.returnCode = QPOOL_OK;
-        output.rest = 0;
         output.total = 0;
         locals.done = 0;
         for (locals.page = 0; locals.page < QPOOL_QX_READ_PAGES && locals.done == 0; locals.page++)
@@ -2348,7 +2335,6 @@ struct QPOOL : public ContractBase
                 if (locals.o.issuer == input.asset.issuer && locals.o.assetName == input.asset.assetName)
                 {
                     output.total = sadd(output.total, (uint64)locals.o.numberOfShares);
-                    if (locals.o.price == (sint64)input.price) output.rest = sadd(output.rest, (uint64)locals.o.numberOfShares);
                 }
             }
         }
@@ -2377,18 +2363,18 @@ struct QPOOL : public ContractBase
         state.mut().totalPayoutsDistributed = sadd(state.get().totalPayoutsDistributed, output.net);
     }
 
-    // A sale that sold nothing: whatever QPOOL's balance lost since balBefore (hand-over and venue
-    // fees) was paid from revenue, so pendingRevenue drops by it and never pays it out again.
+    // A sale that brought in nothing: whatever QPOOL's balance lost since balBefore (hand-over and venue
+    // fees) is paid from revenue. What revenue can't cover now is a deficit, repaid from the next revenue
+    // (END_EPOCH) before anything is paid out, so the members' money is never used for it.
     PRIVATE_PROCEDURE_WITH_LOCALS(ChargeFailedSale)
     {
         qpi.getEntity(SELF, locals.ent);
         locals.balAfter = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
-        output.charged = (input.balBefore > locals.balAfter) ? input.balBefore - locals.balAfter : 0;
-        if (output.charged > 0)
-        {
-            state.mut().pendingRevenue = (state.get().pendingRevenue > output.charged)
-                ? state.get().pendingRevenue - output.charged : 0;
-        }
+        locals.charged = (input.balBefore > locals.balAfter) ? input.balBefore - locals.balAfter : 0;
+        if (locals.charged == 0) return;
+        locals.fromRevenue = (state.get().pendingRevenue < locals.charged) ? state.get().pendingRevenue : locals.charged;
+        state.mut().pendingRevenue = state.get().pendingRevenue - locals.fromRevenue;
+        state.mut().revenueDeficit = sadd(state.get().revenueDeficit, locals.charged - locals.fromRevenue);
     }
 
     // Mid-sale QX/QSWAP payments land in globalUnattributed; this gives them back out.
@@ -2434,7 +2420,7 @@ struct QPOOL : public ContractBase
         locals.kin.dividendPayer = input.dividendPayer;
         CALL(SourceKeyOf, locals.kin, locals.kout);
         if (locals.kout.valid == 0 || !state.get().sources.get(locals.kout.key, locals.led)) return;
-        if (locals.led.qxCount >= QPOOL_MAX_QX_BIDS_PER_LEDGER) return;
+        if (locals.led.qxCount >= QPOOL_MAX_QX_ORDERS_PER_LEDGER) return;
         locals.pos = 0;
         for (locals.i = 0; locals.i < locals.led.qxCount; locals.i++)
         {
@@ -2470,12 +2456,10 @@ struct QPOOL : public ContractBase
         }
         if (locals.old == 0)
         {
-            if (locals.led.askCount >= QPOOL_MAX_QX_BIDS_PER_LEDGER) return;      // (the caller checked room)
+            if (locals.led.askCount >= QPOOL_MAX_QX_ORDERS_PER_LEDGER) return;      // (the caller checked room)
             if (locals.led.askCount == 0) locals.led.askArrivalMark = state.get().qxArrivals;
-            state.mut().qxSeq = sadd(state.get().qxSeq, 1ULL);
             locals.h.askPrice = input.price;
             locals.h.askTick = (uint64)qpi.tick();
-            locals.h.askSeq = state.get().qxSeq;
             locals.h.askEscrow = 0;
             locals.h.askShares = input.newAsk;
             locals.pos = 0;
@@ -2524,7 +2508,6 @@ struct QPOOL : public ContractBase
                 if (locals.led.askCount == 0) locals.led.askTotal = 0;
                 locals.h.askPrice = 0;
                 locals.h.askTick = 0;
-                locals.h.askSeq = 0;
             }
         }
         state.mut().sources.set(locals.kout.key, locals.led);
@@ -2534,9 +2517,9 @@ struct QPOOL : public ContractBase
     // Allocates silent fills to resting bids in priority order.
     PRIVATE_FUNCTION_WITH_LOCALS(QxWaterfall)
     {
-        for (locals.i = 0; locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++) output.alloc.set(locals.i, 0);
+        for (locals.i = 0; locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++) output.alloc.set(locals.i, 0);
         locals.left = input.unrec;
-        for (locals.i = 0; locals.i < input.led.qxCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < input.led.qxCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             if (locals.left == 0) break;
             locals.o = state.get().holdings.get(input.led.qxHold.get(locals.i));
@@ -2548,9 +2531,9 @@ struct QPOOL : public ContractBase
 
     PRIVATE_FUNCTION_WITH_LOCALS(QxAskWaterfall)
     {
-        for (locals.i = 0; locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++) output.alloc.set(locals.i, 0);
+        for (locals.i = 0; locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++) output.alloc.set(locals.i, 0);
         locals.left = input.sold;
-        for (locals.i = 0; locals.i < input.led.askCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < input.led.askCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             if (locals.left == 0) break;
             locals.o = state.get().holdings.get(input.led.askHold.get(locals.i));
@@ -2605,7 +2588,7 @@ struct QPOOL : public ContractBase
             locals.qleft = locals.fillU;
             locals.qgiven = 0;
             locals.qfirst = 0;
-            for (locals.qk = 0; locals.qk < locals.led.qxCount && locals.qk < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.qk++)
+            for (locals.qk = 0; locals.qk < locals.led.qxCount && locals.qk < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.qk++)
             {
                 if (locals.qleft == 0) break;
                 locals.qhid = locals.led.qxHold.get(locals.qk);
@@ -2632,7 +2615,7 @@ struct QPOOL : public ContractBase
             locals.qleft = locals.askU;
             locals.qgiven = 0;
             locals.qfirst = 0;
-            for (locals.qk = 0; locals.qk < locals.led.askCount && locals.qk < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.qk++)
+            for (locals.qk = 0; locals.qk < locals.led.askCount && locals.qk < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.qk++)
             {
                 if (locals.qleft == 0) break;
                 locals.qhid = locals.led.askHold.get(locals.led.askCount - 1 - locals.qk);
@@ -2685,7 +2668,6 @@ struct QPOOL : public ContractBase
         output.ok = 0;
         output.fills = 0;
         locals.rb.asset = input.asset;
-        locals.rb.price = 0;
         CALL(QxBidRest, locals.rb, locals.rbo);
         if (locals.rbo.returnCode != QPOOL_OK) return;
         locals.held = qpi.numberOfShares(input.asset, AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
@@ -2762,6 +2744,8 @@ struct QPOOL : public ContractBase
         if (locals.kout.valid == 0 || !state.get().sources.get(locals.kout.key, locals.led)) return;
         if (locals.led.askCount == 0) return;
         if (locals.kout.key.kind == QPOOL_SOURCE_CONTRACT && locals.led.unsettled != 0) return;
+        // Every fill of an ask pays QPOOL through one QX transfer: none since the mark, nothing sold.
+        if (state.get().qxArrivals == locals.led.askArrivalMark) return;
         locals.restIn.asset = input.asset;
         locals.restIn.price = 0;
         CALL(QxAskRest, locals.restIn, locals.restOut);
@@ -2783,7 +2767,7 @@ struct QPOOL : public ContractBase
         locals.n = locals.led.askCount;
         locals.ids = locals.led.askHold;
         locals.al = locals.wOut.alloc;
-        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             locals.o = state.get().holdings.get(locals.ids.get(locals.i));
             locals.gross.set(locals.i, smul(locals.al.get(locals.i), locals.o.askPrice));
@@ -2796,7 +2780,7 @@ struct QPOOL : public ContractBase
         // ledger is never credited more than its fills paid, so it never draws another's parked QU.
         locals.levels = 0;
         locals.lv = 0;
-        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             locals.endLevel = 1;
             if (locals.i + 1 < locals.n)
@@ -2817,7 +2801,7 @@ struct QPOOL : public ContractBase
         locals.extraLeft = locals.trades - locals.levels;
         // Per level: the fee bound, net split by gross proportion.
         locals.lv = 0;
-        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             locals.endLevel = 1;
             if (locals.i + 1 < locals.n)
@@ -2867,7 +2851,7 @@ struct QPOOL : public ContractBase
         // never more than the counter holds
         locals.potLeft = state.get().globalUnattributed;
         locals.takeFromPot = 0;
-        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             locals.part = locals.give.get(locals.i);
             if (locals.part > locals.potLeft) locals.part = locals.potLeft;
@@ -2876,7 +2860,7 @@ struct QPOOL : public ContractBase
             locals.takeFromPot = locals.takeFromPot + locals.part;
         }
         if (locals.takeFromPot > 0) state.mut().globalUnattributed = state.get().globalUnattributed - locals.takeFromPot;
-        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < locals.n && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             if (locals.al.get(locals.i) == 0) continue;
             locals.hid = locals.ids.get(locals.i);
@@ -2926,13 +2910,13 @@ struct QPOOL : public ContractBase
             if (locals.led.qxCount > 0 || locals.led.askCount > 0)
             {
                 locals.earmarked = 0;
-                for (locals.i = 0; locals.i < locals.led.qxCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+                for (locals.i = 0; locals.i < locals.led.qxCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
                 {
                     if (input.forSale == 0 && locals.led.qxHold.get(locals.i) == input.holdingId) continue;
                     locals.o = state.get().holdings.get(locals.led.qxHold.get(locals.i));
                     locals.earmarked = sadd(locals.earmarked, locals.o.qxEscrow);
                 }
-                for (locals.i = 0; locals.i < locals.led.askCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+                for (locals.i = 0; locals.i < locals.led.askCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
                 {
                     if (input.forSale == 0 && locals.led.askHold.get(locals.i) == input.holdingId) continue;
                     locals.o = state.get().holdings.get(locals.led.askHold.get(locals.i));
@@ -2964,12 +2948,6 @@ struct QPOOL : public ContractBase
                 output.free = locals.i;
             }
         }
-    }
-
-    PRIVATE_FUNCTION(VoteWindowOf)
-    {
-        output.window = (input.kind == QPOOL_KIND_BUY_IPO) ? QPOOL_IPO_VOTE_WINDOW : QPOOL_VOTE_WINDOW;
-        output.lifetime = output.window + ((input.kind == QPOOL_KIND_BUY_IPO) ? QPOOL_IPO_EXECUTE_WINDOW : QPOOL_EXECUTE_WINDOW);
     }
 
     // Scans 676 slots for QPOOL's bids; unlisted prices belong elsewhere.
@@ -3186,6 +3164,9 @@ struct QPOOL : public ContractBase
         output.totalQdogeSpent = state.get().totalQdogeSpent;
         output.totalQdogeBought = state.get().totalQdogeBought;
         output.totalQdogeBurned = state.get().totalQdogeBurned;
+        output.revenueDeficit = state.get().revenueDeficit;
+        output.ipoReconcileChanged = state.get().ipoReconcileChanged;
+        output.ipoReconcileFallbacks = state.get().ipoReconcileFallbacks;
     }
 
     PUBLIC_FUNCTION_WITH_LOCALS(GetSource)
@@ -3351,7 +3332,6 @@ struct QPOOL : public ContractBase
     PRIVATE_PROCEDURE_WITH_LOCALS(EnsureMember)
     {
         output.returnCode = QPOOL_OK;
-        output.isNew = 0;
         locals.key.member = input.member;
         locals.key.poolId = input.poolId;
         locals.pool = state.get().pools.get(input.poolId);
@@ -3382,19 +3362,16 @@ struct QPOOL : public ContractBase
             state.mut().pendingRevenue = sadd(state.get().pendingRevenue, input.fee);
             state.mut().totalRevenue = sadd(state.get().totalRevenue, input.fee);
         }
-        output.isNew = 1;
         output.pool = locals.pool;
     }
 
-    // O(roster): the same loop Tally used to run inline.
+    // O(roster).
     PRIVATE_PROCEDURE_WITH_LOCALS(ReleaseVotes)
     {
-        output.released = 0;
+        locals.released = 0;
         locals.pool = state.get().pools.get(input.poolId);
         locals.base = input.poolId * QPOOL_MAX_CONTRIBUTORS_PER_POOL;
-        locals.wIn.kind = input.kind;
-        CALL(VoteWindowOf, locals.wIn, locals.wOut);
-        locals.voteEnd = input.openTick + locals.wOut.window;
+        locals.voteEnd = input.openTick + QPOOL_VOTE_WINDOW;
         locals.vk.proposalId = input.openTick * QPOOL_MAX_PROPOSALS + input.slot;
         for (locals.j = 0; locals.j < locals.pool.contributorCount; locals.j++)
         {
@@ -3418,12 +3395,12 @@ struct QPOOL : public ContractBase
                 }
             }
             state.mut().votes.removeByKey(locals.vk);
-            output.released = output.released + 1;
+            locals.released = locals.released + 1;
         }
-        if (output.released > 0)
+        if (locals.released > 0)
         {
             locals.pool = state.get().pools.get(input.poolId);
-            locals.pool.voteRows = (locals.pool.voteRows > output.released) ? locals.pool.voteRows - output.released : 0;
+            locals.pool.voteRows = (locals.pool.voteRows > locals.released) ? locals.pool.voteRows - locals.released : 0;
             state.mut().pools.set(input.poolId, locals.pool);
         }
     }
@@ -3458,21 +3435,21 @@ struct QPOOL : public ContractBase
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
         }
-        // No two active pools may share a name -- confusing otherwise.
+        // No two active pools may share a name -- confusing otherwise. The same walk finds the lowest free slot.
+        locals.freeSlot = QPOOL_MAX_POOLS;
         for (locals.i = 0; locals.i < QPOOL_MAX_POOLS; locals.i++)
         {
-            if (state.get().pools.get(locals.i).active != 0
-                && state.get().pools.get(locals.i).poolName == input.poolName)
+            if (state.get().pools.get(locals.i).active == 0)
+            {
+                if (locals.freeSlot == QPOOL_MAX_POOLS) locals.freeSlot = locals.i;
+            }
+            else if (state.get().pools.get(locals.i).poolName == input.poolName)
             {
                 qpi.transfer(qpi.invocator(), qpi.invocationReward());
                 output.returnCode = QPOOL_ERR_DUPLICATE_NAME; return;
             }
         }
-        // Lowest free slot; active pools are packed below poolFreeHint.
-        for (locals.i = state.get().poolFreeHint; locals.i < QPOOL_MAX_POOLS; locals.i++)
-        {
-            if (state.get().pools.get(locals.i).active == 0) break;
-        }
+        locals.i = locals.freeSlot;
         if (locals.i >= QPOOL_MAX_POOLS)
         {
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
@@ -3508,24 +3485,13 @@ struct QPOOL : public ContractBase
             }
         }
 
-        locals.pool = state.get().pools.get(locals.i);
+        // A reused slot starts from scratch (locals.pool is still all zero here).
         locals.pool.creator = qpi.invocator();
         locals.pool.poolName = input.poolName;
-        locals.pool.uncommittedTotal = 0;
-        locals.pool.committedTotal = 0;
-        locals.pool.contributorCount = 0;
-        locals.pool.holdingCount = 0;
         locals.pool.permissioned = input.permissioned;
-        locals.pool.admissionRoot = NULL_ID;
         locals.pool.active = 1;
-        locals.pool.offerCount = 0;
-        locals.pool.admittedCount = 0;
-        locals.pool.ownershipRows = 0;
-        locals.pool.depositCount = 0;
-        locals.pool.ipoHoldings = 0;
         state.mut().pools.set(locals.i, locals.pool);
         state.mut().poolCount = state.get().poolCount + 1;
-        state.mut().poolFreeHint = locals.i + 1;
 
         output.poolId = locals.i;
         output.returnCode = QPOOL_OK;
@@ -3670,7 +3636,14 @@ struct QPOOL : public ContractBase
     // Withdraws uncommitted QU; committed capital exits via the position market.
     PUBLIC_PROCEDURE_WITH_LOCALS(WithdrawUncommitted)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS || input.amount == 0)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -3706,7 +3679,7 @@ struct QPOOL : public ContractBase
 
         if (qpi.transfer(qpi.invocator(), (sint64)input.amount) < 0)
         {
-            // Failed payment restores both records untouched (C028).
+            // Failed payment restores both records untouched.
             locals.c.uncommitted = locals.c.uncommitted + input.amount;
             state.mut().contributions.set(locals.key, locals.c);
             locals.pool.uncommittedTotal = locals.totalBefore;
@@ -3720,7 +3693,14 @@ struct QPOOL : public ContractBase
     // Creator curates the allow-list; new entrants can't dilute holdings.
     PUBLIC_PROCEDURE_WITH_LOCALS(SetAdmission)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS || input.member == NULL_ID || input.allowed > 1)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -3759,10 +3739,17 @@ struct QPOOL : public ContractBase
         output.returnCode = QPOOL_OK;
     }
 
-    // Toggles open/permissioned; only gates future joining, never existing seats (D7).
+    // Toggles open/permissioned; only gates future joining, never existing seats.
     PUBLIC_PROCEDURE_WITH_LOCALS(SetPermissioned)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS || input.permissioned > 1)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -3780,7 +3767,14 @@ struct QPOOL : public ContractBase
     // Frees an untouched pool's slot; fee is not refunded. Creator only.
     PUBLIC_PROCEDURE_WITH_LOCALS(CloseEmptyPool)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
         locals.pool = state.get().pools.get(input.poolId);
         if (locals.pool.active == 0) { output.returnCode = QPOOL_ERR_NOT_FOUND; return; }
@@ -3794,7 +3788,6 @@ struct QPOOL : public ContractBase
         }
         state.mut().pools.set(input.poolId, locals.blank);       // locals start zeroed, so blank pool is all-zero
         state.mut().poolCount = (state.get().poolCount > 0) ? state.get().poolCount - 1 : 0;
-        if (input.poolId < state.get().poolFreeHint) state.mut().poolFreeHint = input.poolId;
         output.returnCode = QPOOL_OK;
     }
 
@@ -3803,10 +3796,16 @@ struct QPOOL : public ContractBase
     // BUY votes weigh uncommitted QU; SELL weigh target cost basis.
     PUBLIC_PROCEDURE_WITH_LOCALS(Propose)
     {
-        // Free: refund anything attached, whatever happens below.
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS || input.kind < QPOOL_KIND_BUY_QSWAP
-            || input.kind > QPOOL_KIND_SELL_QX_LIMIT || input.kind == 6)
+            || input.kind > QPOOL_KIND_SELL_QX_LIMIT)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
         }
@@ -3830,9 +3829,8 @@ struct QPOOL : public ContractBase
             if (state.get().proposals.get(locals.i).poolId != input.poolId) continue;
             if (state.get().proposals.get(locals.i).proposer != qpi.invocator()) continue;
             locals.slotStatus = state.get().proposals.get(locals.i).status;
-            locals.life = (state.get().proposals.get(locals.i).kind == QPOOL_KIND_BUY_IPO) ? QPOOL_IPO_PROPOSAL_LIFETIME : QPOOL_PROPOSAL_LIFETIME;
             if ((locals.slotStatus == QPOOL_PROP_OPEN || locals.slotStatus == QPOOL_PROP_PASSED)
-                && (uint64)qpi.tick() - state.get().proposals.get(locals.i).openTick <= locals.life)
+                && (uint64)qpi.tick() - state.get().proposals.get(locals.i).openTick <= QPOOL_PROPOSAL_LIFETIME)
             {
                 output.returnCode = QPOOL_ERR_PROPOSAL_PENDING; return;
             }
@@ -3991,14 +3989,13 @@ struct QPOOL : public ContractBase
                 || locals.slotStatus == QPOOL_PROP_REJECTED
                 || locals.slotStatus == QPOOL_PROP_EXPIRED
                 || locals.slotStatus == QPOOL_PROP_FAILED) break;
-            locals.life = (state.get().proposals.get(locals.i).kind == QPOOL_KIND_BUY_IPO) ? QPOOL_IPO_PROPOSAL_LIFETIME : QPOOL_PROPOSAL_LIFETIME;
-            if ((uint64)qpi.tick() - state.get().proposals.get(locals.i).openTick > locals.life) break;
+            if ((uint64)qpi.tick() - state.get().proposals.get(locals.i).openTick > QPOOL_PROPOSAL_LIFETIME) break;
         }
         if (locals.i >= QPOOL_MAX_PROPOSALS)
         {
             output.returnCode = QPOOL_ERR_CAPACITY; return;
         }
-        // Cleans vote rows of an expired-but-untallied proposal before reuse (C051).
+        // Cleans vote rows of an expired-but-untallied proposal before reuse.
         if (state.get().proposals.get(locals.i).kind != 0
             && (state.get().proposals.get(locals.i).status == QPOOL_PROP_OPEN
                 || state.get().proposals.get(locals.i).status == QPOOL_PROP_PASSED))
@@ -4044,7 +4041,6 @@ struct QPOOL : public ContractBase
         locals.p.noWeight = 0;
         locals.p.eligibleWeight = locals.weight;
         locals.p.openTick = qpi.tick();
-        locals.p.passedTick = 0;
         locals.p.status = QPOOL_PROP_OPEN;
         state.mut().proposals.set(locals.i, locals.p);
         if (input.kind > QPOOL_KIND_BUY_IPO)
@@ -4062,7 +4058,14 @@ struct QPOOL : public ContractBase
     // One vote per member/proposal. BUY weighs uncommitted QU; SELL weighs seat units.
     PUBLIC_PROCEDURE_WITH_LOCALS(Vote)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.proposalId >= QPOOL_MAX_PROPOSALS || input.approve > 1)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -4072,9 +4075,7 @@ struct QPOOL : public ContractBase
         {
             output.returnCode = QPOOL_ERR_WRONG_STATUS; return;
         }
-        locals.wIn.kind = locals.p.kind;
-        CALL(VoteWindowOf, locals.wIn, locals.wOut);
-        if ((uint64)qpi.tick() - locals.p.openTick > locals.wOut.window)
+        if ((uint64)qpi.tick() - locals.p.openTick > QPOOL_VOTE_WINDOW)
         {
             output.returnCode = QPOOL_ERR_WINDOW_CLOSED; return;
         }
@@ -4088,7 +4089,7 @@ struct QPOOL : public ContractBase
             {
                 output.returnCode = QPOOL_ERR_NOT_MEMBER; return;
             }
-            // Money added at or after openTick has no vote (C006, D3). freshQu covers everything added
+            // Money added at or after openTick has no vote. freshQu covers everything added
             // in that time (and possibly a little before it), so the weight never exceeds what the member
             // had when the proposal opened.
             locals.weight = locals.c.uncommitted;
@@ -4150,7 +4151,7 @@ struct QPOOL : public ContractBase
         if (locals.p.kind <= QPOOL_KIND_BUY_IPO)
         {
             // Locks grow per-vote and sum across proposals; only ever over-blocks, never under.
-            locals.end = locals.p.openTick + locals.wOut.lifetime;
+            locals.end = locals.p.openTick + QPOOL_PROPOSAL_LIFETIME;
             if (locals.end > QPOOL_TICK_LIMIT) locals.end = QPOOL_TICK_LIMIT;
             if ((uint64)qpi.tick() > locals.c.lockExpiryTick)
             {
@@ -4164,7 +4165,7 @@ struct QPOOL : public ContractBase
         else
         {
             // Locks the seat until this vote can no longer be cast.
-            locals.end = locals.p.openTick + locals.wOut.window;
+            locals.end = locals.p.openTick + QPOOL_VOTE_WINDOW;
             if (locals.own.voteLockUntilTick < locals.end)
             {
                 locals.own.voteLockUntilTick = locals.end;
@@ -4182,19 +4183,24 @@ struct QPOOL : public ContractBase
     // Closes the vote after its window; permissionless.
     //   REJECTED: failed quorum/majority, all rows deleted.
     //   PASSED: quorum+majority met; BUY keeps YES rows (payers) until Execute.
-    //   EXPIRED: would have passed, but tallied past the execute window too (C019, D18).
+    //   EXPIRED: would have passed, but tallied past the execute window too.
     PUBLIC_PROCEDURE_WITH_LOCALS(Tally)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.proposalId >= QPOOL_MAX_PROPOSALS) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
         locals.p = state.get().proposals.get(input.proposalId);
         if (locals.p.kind == 0 || locals.p.status != QPOOL_PROP_OPEN)
         {
             output.returnCode = QPOOL_ERR_WRONG_STATUS; return;
         }
-        locals.wIn.kind = locals.p.kind;
-        CALL(VoteWindowOf, locals.wIn, locals.wOut);
-        if ((uint64)qpi.tick() - locals.p.openTick <= locals.wOut.window)
+        if ((uint64)qpi.tick() - locals.p.openTick <= QPOOL_VOTE_WINDOW)
         {
             output.returnCode = QPOOL_ERR_WINDOW_OPEN; return;
         }
@@ -4206,20 +4212,19 @@ struct QPOOL : public ContractBase
         {
             locals.p.status = QPOOL_PROP_REJECTED;
         }
-        else if ((uint64)qpi.tick() - locals.p.openTick > locals.wOut.lifetime)
+        else if ((uint64)qpi.tick() - locals.p.openTick > QPOOL_PROPOSAL_LIFETIME)
         {
             locals.p.status = QPOOL_PROP_EXPIRED;
         }
         else
         {
             locals.p.status = QPOOL_PROP_PASSED;
-            locals.p.passedTick = locals.p.openTick + locals.wOut.window;
             if (locals.p.kind <= QPOOL_KIND_BUY_IPO) locals.rvIn.which = 1;      // the YES voters stay locked until Execute
         }
         state.mut().proposals.set(input.proposalId, locals.p);
 
         // Deletes unneeded vote rows and lifts locks (ReleaseVotes); bounded
-        // by contributorCount (<= 256).
+        // by contributorCount (<= QPOOL_MAX_CONTRIBUTORS_PER_POOL).
         if (locals.cast != 0)
         {
             locals.rvIn.slot = input.proposalId;
@@ -4233,14 +4238,15 @@ struct QPOOL : public ContractBase
         output.returnCode = QPOOL_OK;
     }
 
-    // ======================== Operators (K8.1) ========================
+    // ======================== Operators ========================
     // True when `who` is the creator or a named admin.
     // NULL_ID is never an operator (empty slot = NULL_ID).
     PRIVATE_FUNCTION(IsPoolOperator)
     {
         output.yes = 0;
         if (input.who == NULL_ID) return;
-        if (input.who == input.creator || input.who == input.a0 || input.who == input.a1 || input.who == input.a2) output.yes = 1;
+        if (input.who == input.pool.creator || input.who == input.pool.admin0
+            || input.who == input.pool.admin1 || input.who == input.pool.admin2) output.yes = 1;
     }
 
     // Creator replaces the whole admin list; NULL_ID clears a slot.
@@ -4249,7 +4255,14 @@ struct QPOOL : public ContractBase
     // Effective at once, reversible at once; no-op list writes nothing.
     PUBLIC_PROCEDURE_WITH_LOCALS(SetPoolAdmins)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
         locals.pool = state.get().pools.get(input.poolId);
         if (locals.pool.active == 0) { output.returnCode = QPOOL_ERR_NOT_FOUND; return; }
@@ -4278,12 +4291,18 @@ struct QPOOL : public ContractBase
     // IPO bids run here: qpi.bidInIPO refuses during a contract callback.
     PUBLIC_PROCEDURE_WITH_LOCALS(Execute)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.proposalId >= QPOOL_MAX_PROPOSALS) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
         locals.p = state.get().proposals.get(input.proposalId);
         if (locals.p.status != QPOOL_PROP_PASSED) { output.returnCode = QPOOL_ERR_WRONG_STATUS; return; }
-        if ((uint64)qpi.tick() - locals.p.passedTick >
-            ((locals.p.kind == QPOOL_KIND_BUY_IPO) ? QPOOL_IPO_EXECUTE_WINDOW : QPOOL_EXECUTE_WINDOW))
+        if ((uint64)qpi.tick() - locals.p.openTick > QPOOL_PROPOSAL_LIFETIME)
         {
             locals.p.status = QPOOL_PROP_EXPIRED;
             state.mut().proposals.set(input.proposalId, locals.p);
@@ -4302,10 +4321,7 @@ struct QPOOL : public ContractBase
         locals.pool = state.get().pools.get(locals.p.poolId);
         if (locals.pool.active == 0) { output.returnCode = QPOOL_ERR_NOT_FOUND; return; }
         // Only operators place orders; expiry itself stays permissionless.
-        locals.opIn.creator = locals.pool.creator;
-        locals.opIn.a0 = locals.pool.admin0;
-        locals.opIn.a1 = locals.pool.admin1;
-        locals.opIn.a2 = locals.pool.admin2;
+        locals.opIn.pool = locals.pool;
         locals.opIn.who = qpi.invocator();
         CALL(IsPoolOperator, locals.opIn, locals.opOut);
         if (locals.opOut.yes == 0) { output.returnCode = QPOOL_ERR_NOT_AUTHORIZED; return; }
@@ -4322,7 +4338,7 @@ struct QPOOL : public ContractBase
             // Cheap refusals first, before the free-slot search and roster pass.
             if (locals.p.kind == QPOOL_KIND_BUY_IPO)
             {
-                // Re-validated too (C001): nothing from Propose is trusted.
+                // Re-validated too: nothing from Propose is trusted.
                 if (locals.p.price == 0 || locals.p.price > QPOOL_IPO_MAX_PRICE
                     || locals.p.holdingId <= (uint64)SELF_INDEX || locals.p.holdingId > QPOOL_MAX_CONTRACT_INDEX
                     || locals.p.asset.assetName != 0 || locals.p.asset.issuer != NULL_ID
@@ -4355,7 +4371,7 @@ struct QPOOL : public ContractBase
                 {
                     output.returnCode = QPOOL_ERR_CAPACITY; return;
                 }
-                // Pool's own IPO-holding quota (C013): can't starve other pools' bids.
+                // Pool's own IPO-holding quota: can't starve other pools' bids.
                 if (locals.pool.ipoHoldings >= QPOOL_MAX_IPO_HOLDINGS_PER_POOL)
                 {
                     output.returnCode = QPOOL_ERR_CAPACITY; return;
@@ -4397,7 +4413,6 @@ struct QPOOL : public ContractBase
                     locals.row.liveSeats = 0;
                     locals.row.liveValue = 0;
                     locals.row.reconciled = 0;
-                    locals.row.wonShares = 0;
                 }
             }
 
@@ -4450,7 +4465,7 @@ struct QPOOL : public ContractBase
                 output.returnCode = locals.srcOut.returnCode; return;
             }
 
-            // Pass 1 (read-only): YES voters pay, capped by weight/balance (C006, D3).
+            // Pass 1 (read-only): YES voters pay, capped by weight/balance.
             locals.base = locals.p.poolId * QPOOL_MAX_CONTRIBUTORS_PER_POOL;
             locals.yesSum = 0;
             locals.yesCount = 0;
@@ -4471,7 +4486,7 @@ struct QPOOL : public ContractBase
                 locals.yesSum = sadd(locals.yesSum, locals.share);
                 if (locals.share != 0) locals.yesCount = locals.yesCount + 1;
             }
-            // Funded = min(voted amount, what YES voters can pay) (C015).
+            // Funded = min(voted amount, what YES voters can pay).
             locals.assigned = (locals.p.quAmount < locals.yesSum) ? locals.p.quAmount : locals.yesSum;
             // Order size the funded amount buys; swap's min-out scales too.
             if (locals.p.kind == QPOOL_KIND_BUY_QSWAP)
@@ -4672,7 +4687,7 @@ struct QPOOL : public ContractBase
                 locals.bids.seats = (uint64)locals.ipoResult;
                 locals.bids.prices.set(0, locals.p.price);
                 locals.bids.seatsAt.set(0, (uint64)locals.ipoResult);
-                // Detects (can't prevent) the core overspending other pools' money (C001).
+                // Detects (can't prevent) the core overspending other pools' money.
                 qpi.getEntity(SELF, locals.ent);
                 locals.balAfter = locals.ent.incomingAmount - locals.ent.outgoingAmount;
                 if (locals.balBefore > locals.balAfter && locals.balBefore - locals.balAfter > locals.share)
@@ -4749,10 +4764,8 @@ struct QPOOL : public ContractBase
             // Resting remainder: records price/tick for CancelQxBid's age limit.
             if (locals.p.kind == QPOOL_KIND_BUY_QX && locals.h.pendingShares > 0)
             {
-                state.mut().qxSeq = sadd(state.get().qxSeq, 1ULL);
                 locals.h.qxBidPrice = locals.p.price;
                 locals.h.qxBidTick = (uint64)qpi.tick();
-                locals.h.qxSeq = state.get().qxSeq;
                 locals.h.qxEscrow = 0;
                 locals.nqIn.holdingId = locals.newHoldingId;
                 locals.nqIn.asset = locals.h.asset;
@@ -4861,7 +4874,7 @@ struct QPOOL : public ContractBase
             locals.gaBefore = state.get().globalUnattributed;
 
             {
-                // BUGFIX: releaseShares needs QPOOL to already manage the shares.
+                // releaseShares needs QPOOL to already manage the shares.
                 // Checks QSWAP/QX/self and transfers from whichever actually holds them.
                 locals.alreadyManaged = qpi.numberOfShares(locals.h.asset,
                     AssetOwnershipSelect{ SELF, QPOOL_QSWAP_CONTRACT_INDEX, false, false },
@@ -4899,7 +4912,7 @@ struct QPOOL : public ContractBase
                 locals.swapSellIn.assetName = locals.h.asset.assetName;
                 locals.swapSellIn.assetAmountIn = (sint64)locals.p.shares;
                 locals.swapSellIn.quAmountOutMin = (sint64)locals.p.quAmount; // min proceeds
-                // BUGFIX: needs invocationReward >= QSWAP_ADDITIONAL_FEE or it silently no-ops.
+                // needs invocationReward >= QSWAP_ADDITIONAL_FEE or it silently no-ops.
                 INVOKE_OTHER_CONTRACT_PROCEDURE_E(QSWAP, SwapExactAssetForQu,
                     locals.swapSellIn, locals.swapSellOut, QPOOL_QSWAP_SELL_FEE, sellErr);
                 // QSWAP's payback (proceeds or refund) is now accounted for, unparked.
@@ -4978,10 +4991,10 @@ struct QPOOL : public ContractBase
                     output.returnCode = QPOOL_ERR_NOT_FOUND; return;
                 }
                 if (locals.pLed.unsettled != 0) { output.returnCode = QPOOL_ERR_SETTLEMENT_PENDING; return; }
-                if (locals.pLed.askCount >= QPOOL_MAX_QX_BIDS_PER_LEDGER) { output.returnCode = QPOOL_ERR_QX_BID_PENDING; return; }
+                if (locals.pLed.askCount >= QPOOL_MAX_QX_ORDERS_PER_LEDGER) { output.returnCode = QPOOL_ERR_QX_BID_PENDING; return; }
                 // One pool holds at most this many ask-side places.
                 locals.cntSlots = 0;
-                for (locals.i = 0; locals.i < locals.pLed.askCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+                for (locals.i = 0; locals.i < locals.pLed.askCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
                 {
                     locals.ho = state.get().holdings.get(locals.pLed.askHold.get(locals.i));
                     if (locals.ho.poolId == locals.p.poolId) locals.cntSlots = locals.cntSlots + 1;
@@ -5067,14 +5080,14 @@ struct QPOOL : public ContractBase
             {
                 output.returnCode = QPOOL_ERR_NO_FILL; return;
             }
-            // K8.3: resting sell whose fills don't cover QX's hand-over fee
+            // resting sell whose fills don't cover QX's hand-over fee
             // (at most 2x100) draws from QPOOL's own revenue instead.
             // Refused if revenue can't cover it (never leaves books short).
             if (locals.resting != 0 && locals.costs > 0 && locals.bookOut.net <= locals.costs && state.get().pendingRevenue < locals.costs)
             {
                 output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
             }
-            // K8.3: resting asks need crediting with fills since last credit
+            // resting asks need crediting with fills since last credit
             // BEFORE a new ask joins; sold shares came off front.
             // A cheaper new ask mustn't be handed them.
             if (locals.resting != 0 && locals.pLed.askCount > 0)
@@ -5200,15 +5213,9 @@ struct QPOOL : public ContractBase
 
             if (locals.sold == 0 && locals.keep == 0)
             {
-                // Nothing sold or resting: any hand-over fee spent becomes revenue.
-                qpi.getEntity(SELF, locals.ent);
-                locals.balAfter = locals.ent.incomingAmount - locals.ent.outgoingAmount;
-                if (locals.balBefore > locals.balAfter)
-                {
-                    locals.fee = locals.balBefore - locals.balAfter;
-                    state.mut().pendingRevenue = (state.get().pendingRevenue > locals.fee)
-                        ? state.get().pendingRevenue - locals.fee : 0;
-                }
+                // Nothing sold or resting: any hand-over fee spent is paid from revenue.
+                locals.cfIn.balBefore = locals.balBefore;
+                CALL(ChargeFailedSale, locals.cfIn, locals.cfOut);
                 output.returnCode = (locals.code != QPOOL_OK) ? locals.code : QPOOL_ERR_EXTERNAL_CALL;
                 return;
             }
@@ -5217,11 +5224,11 @@ struct QPOOL : public ContractBase
             qpi.getEntity(SELF, locals.ent);
             locals.balAfter = locals.ent.incomingAmount - locals.ent.outgoingAmount;
             locals.received = (locals.balAfter > locals.balBefore) ? locals.balAfter - locals.balBefore : 0;
-            // A resting sell's hand-over fee (if any) is QPOOL's revenue.
-            if (locals.resting != 0 && locals.received == 0 && locals.balBefore > locals.balAfter)
+            // A resting sell's hand-over fee (if any) is paid from revenue.
+            if (locals.resting != 0 && locals.received == 0)
             {
-                locals.fee = locals.balBefore - locals.balAfter;
-                state.mut().pendingRevenue = (state.get().pendingRevenue > locals.fee) ? state.get().pendingRevenue - locals.fee : 0;
+                locals.cfIn.balBefore = locals.balBefore;
+                CALL(ChargeFailedSale, locals.cfIn, locals.cfOut);
             }
             // Resting part recorded first; the weight change below removes sold+resting.
             if (locals.keep > 0)
@@ -5292,7 +5299,14 @@ struct QPOOL : public ContractBase
     };
     PUBLIC_PROCEDURE_WITH_LOCALS(CancelQxAsk)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         output.cancelledShares = 0;
         output.pendingLeft = 0;
         if (input.poolId >= QPOOL_MAX_POOLS || input.holdingId >= QPOOL_MAX_HOLDINGS)
@@ -5314,16 +5328,13 @@ struct QPOOL : public ContractBase
         {
             output.returnCode = QPOOL_ERR_NOT_FOUND; return;
         }
-        locals.opIn.creator = locals.pool.creator;
-        locals.opIn.a0 = locals.pool.admin0;
-        locals.opIn.a1 = locals.pool.admin1;
-        locals.opIn.a2 = locals.pool.admin2;
+        locals.opIn.pool = locals.pool;
         locals.opIn.who = qpi.invocator();
         CALL(IsPoolOperator, locals.opIn, locals.opOut);
         locals.allowed = locals.opOut.yes;
         if (locals.allowed == 0 && locals.h.askShares > 0 && locals.h.askPrice != 0
             && (uint64)qpi.tick() > locals.h.askTick
-            && (uint64)qpi.tick() - locals.h.askTick > QPOOL_QX_BID_MAX_AGE_TICKS)
+            && (uint64)qpi.tick() - locals.h.askTick > QPOOL_QX_ORDER_MAX_AGE_TICKS)
         {
             locals.allowed = 1;
         }
@@ -5403,7 +5414,14 @@ struct QPOOL : public ContractBase
     // Unclaimed = universe total minus recognised; capped at pendingShares, idempotent.
     PUBLIC_PROCEDURE_WITH_LOCALS(ReconcileHolding)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.holdingId >= QPOOL_MAX_HOLDINGS) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
         locals.h = state.get().holdings.get(input.holdingId);
         if (locals.h.costBasis == 0 || locals.h.active == 0) { output.returnCode = QPOOL_ERR_NOT_FOUND; return; }
@@ -5457,7 +5475,7 @@ struct QPOOL : public ContractBase
     }
 
     // ======================== CancelQxBid ========================
-    // Reclaims a resting BUY_QX bid (see "BUYING ON QX" above).
+    // Reclaims a resting BUY_QX bid.
     // WHO: operator any time, anyone past max age; QU goes to seat owners.
     // WHAT: counts fills first (no-op if full); else asks QX to remove rest.
     // REFUND: split by cost units like SettleIpo; shrinks owner cost pro-rata.
@@ -5474,7 +5492,7 @@ struct QPOOL : public ContractBase
         QxWaterfall_input wIn; QxWaterfall_output wOut;
         TakeBackRefund_input tbIn; TakeBackRefund_output tbOut;
         QX::RemoveFromBidOrder_input rmIn; QX::RemoveFromBidOrder_output rmOut;
-        Entity ent; uint128 accrued; sint64 held;
+        Entity ent; uint128 accrued;
         BidFills_input bfIn; BidFills_output bfOut;
         ResolveUnresolved_input rsIn; ResolveUnresolved_output rsOut;
         uint64 allowed; uint64 unclaimed; uint64 newClaim; uint64 pendingNow; uint64 removed;
@@ -5484,7 +5502,14 @@ struct QPOOL : public ContractBase
     };
     PUBLIC_PROCEDURE_WITH_LOCALS(CancelQxBid)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         output.cancelledShares = 0;
         output.refunded = 0;
         output.pendingLeft = 0;
@@ -5514,16 +5539,13 @@ struct QPOOL : public ContractBase
         }
         // ---- 2. who may cancel ----
         // Operators any time; everyone else once the bid is stale.
-        locals.opIn.creator = locals.pool.creator;
-        locals.opIn.a0 = locals.pool.admin0;
-        locals.opIn.a1 = locals.pool.admin1;
-        locals.opIn.a2 = locals.pool.admin2;
+        locals.opIn.pool = locals.pool;
         locals.opIn.who = qpi.invocator();
         CALL(IsPoolOperator, locals.opIn, locals.opOut);
         locals.allowed = locals.opOut.yes;
         if (locals.allowed == 0 && locals.h.pendingShares > 0 && locals.h.qxBidPrice != 0
             && (uint64)qpi.tick() > locals.h.qxBidTick
-            && (uint64)qpi.tick() - locals.h.qxBidTick > QPOOL_QX_BID_MAX_AGE_TICKS)
+            && (uint64)qpi.tick() - locals.h.qxBidTick > QPOOL_QX_ORDER_MAX_AGE_TICKS)
         {
             locals.allowed = 1;
         }
@@ -5562,7 +5584,7 @@ struct QPOOL : public ContractBase
         locals.wIn.unrec = locals.unclaimed;
         CALL(QxWaterfall, locals.wIn, locals.wOut);
         locals.newClaim = 0;
-        for (locals.i = 0; locals.i < locals.led.qxCount && locals.i < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.i++)
+        for (locals.i = 0; locals.i < locals.led.qxCount && locals.i < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.i++)
         {
             if (locals.led.qxHold.get(locals.i) == input.holdingId) locals.newClaim = locals.wOut.alloc.get(locals.i);
         }
@@ -5772,11 +5794,18 @@ struct QPOOL : public ContractBase
     // ======================== Payouts ========================
 
     // Claims this member's dividends/proceeds on one holding.
-    // A worthless row (cost 0, or the holding retired) is cleaned up here too (C013).
-    // Nothing-owed on a non-retired holding writes nothing (C022, D23).
+    // A worthless row (cost 0, or the holding retired) is cleaned up here too.
+    // Nothing-owed on a non-retired holding writes nothing.
     PUBLIC_PROCEDURE_WITH_LOCALS(ClaimPayout)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.holdingId >= QPOOL_MAX_HOLDINGS) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
         locals.h = state.get().holdings.get(input.holdingId);
         if (locals.h.costBasis == 0) { output.returnCode = QPOOL_ERR_NOT_FOUND; return; }
@@ -5862,7 +5891,14 @@ struct QPOOL : public ContractBase
     // 3. Bid, then writes; paid from funds, evictions fund next rebid.
     PUBLIC_PROCEDURE_WITH_LOCALS(RebidIpo)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         // ---- 1. refusals that need only lookups ----
         if (input.holdingId >= QPOOL_MAX_HOLDINGS || input.price == 0 || input.price > QPOOL_IPO_MAX_PRICE
             || input.quantity > QPOOL_IPO_MAX_QUANTITY)
@@ -5876,10 +5912,7 @@ struct QPOOL : public ContractBase
         }
         // Operator-only bidding; the owner decided the creator (+ admins) runs the auction.
         locals.pool = state.get().pools.get(locals.h.poolId);
-        locals.opIn.creator = locals.pool.creator;
-        locals.opIn.a0 = locals.pool.admin0;
-        locals.opIn.a1 = locals.pool.admin1;
-        locals.opIn.a2 = locals.pool.admin2;
+        locals.opIn.pool = locals.pool;
         locals.opIn.who = qpi.invocator();
         CALL(IsPoolOperator, locals.opIn, locals.opOut);
         if (locals.pool.active == 0 || locals.opOut.yes == 0)
@@ -5996,7 +6029,7 @@ struct QPOOL : public ContractBase
         {
             output.returnCode = QPOOL_ERR_IPO_REJECTED; return;           // nothing was taken, nothing is written
         }
-        // Detects (can't prevent) net loss exceeding cost (C001).
+        // Detects (can't prevent) net loss exceeding cost.
         qpi.getEntity(SELF, locals.ent);
         locals.balAfter = locals.ent.incomingAmount - locals.ent.outgoingAmount;
         locals.overspent = 0;
@@ -6062,10 +6095,10 @@ struct QPOOL : public ContractBase
     }
 
     // One IPO holding's settlement, called by BEGIN_EPOCH and SettleIpo alike.
-    // WHEN: once snapshot exists and epoch moved on (C020, C110).
-    // WHAT: reads won/spent from snapshot, refunds rest; costBasis = spent (C004/C005/C038).
-    // NAME: winning seats needs chain name; NAME_UNPROVEN if shares lacking (C037).
-    // REFUND: split by cost units, running-total rounded (C068).
+    // WHEN: once snapshot exists and epoch moved on.
+    // WHAT: reads won/spent from snapshot, refunds rest; costBasis = spent.
+    // NAME: winning seats needs chain name; NAME_UNPROVEN if shares lacking.
+    // REFUND: split by cost units, running-total rounded.
     // A holding with shares is never retired to 0 cost.
     PRIVATE_PROCEDURE_WITH_LOCALS(SettleHolding)
     {
@@ -6156,15 +6189,26 @@ struct QPOOL : public ContractBase
             locals.held = qpi.numberOfShares(locals.h.asset,
                 AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
             if (locals.held < 0) locals.held = 0;
-            // Universe must hold enough; this only proves it, doesn't decide the amount.
-            locals.proven = ((uint64)locals.held >= sadd(locals.led.recognized, locals.seat.shares)) ? 1 : 0;
             // Guards against a ledger ever mixing two different asset names.
-            if (locals.led.assetName != 0 && locals.led.assetName != locals.h.asset.assetName) locals.proven = 0;
-            if (locals.proven == 0)
+            if (locals.led.assetName != 0 && locals.led.assetName != locals.h.asset.assetName)
             {
                 output.returnCode = QPOOL_ERR_NAME_UNPROVEN; return;
             }
+            // Settle at most the shares the universe shows beyond what other holdings already count. A
+            // snapshot BEGIN_EPOCH couldn't check may over-count; refusing forever would keep every
+            // dividend of this contract in escrow. Seats that never arrived were refunded into the pot,
+            // so they are paid back from it at their snapshot cost.
             locals.myShare = locals.seat.shares;
+            if ((uint64)locals.held < sadd(locals.led.recognized, locals.seat.shares))
+            {
+                locals.myShare = ((uint64)locals.held > locals.led.recognized) ? (uint64)locals.held - locals.led.recognized : 0;
+                locals.spentOnSeats = div((uint128)locals.spentOnSeats * (uint128)locals.myShare, (uint128)locals.seat.shares).low;
+                locals.fromIpo = locals.h.ipoAtRisk - locals.spentOnSeats;
+                locals.draw = (locals.fromIpo < state.get().ipoRefundEscrow) ? locals.fromIpo : state.get().ipoRefundEscrow;
+                locals.leftover = sadd(locals.h.ipoAvailable, locals.draw);
+                locals.seat.shares = locals.myShare;
+                locals.seat.spent = locals.spentOnSeats;
+            }
         }
         // Holdings with shares keep at least one cost unit.
         if (locals.myShare > 0 && locals.leftover >= locals.h.costBasis) locals.leftover = locals.h.costBasis - 1;
@@ -6316,7 +6360,6 @@ struct QPOOL : public ContractBase
             locals.row.liveSeats = 0;
             locals.row.liveValue = 0;
             locals.row.reconciled = 0;
-            locals.row.wonShares = 0;
         }
         state.mut().ipoTargets.set(locals.rowIdx, locals.row);
 
@@ -6339,7 +6382,14 @@ struct QPOOL : public ContractBase
     // Manual settlement backup for BEGIN_EPOCH's automatic pass; same logic (SettleHolding), free.
     PUBLIC_PROCEDURE_WITH_LOCALS(SettleIpo)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         locals.sIn.holdingId = input.holdingId;
         CALL(SettleHolding, locals.sIn, locals.sOut);
         output.returnCode = locals.sOut.returnCode;
@@ -6350,29 +6400,34 @@ struct QPOOL : public ContractBase
     // ======================== Syndication ========================
 
     // Deposits owned asset; depositor gets 100% seats, sellable via OfferPosition.
-    // Creator only (D16); no join fee, no QU committed (kept out of committedTotal).
+    // Creator only; no join fee, no QU committed (kept out of committedTotal).
     // Shares must already be under QPOOL's management (QX TransferShareManagementRights first);
     // if refused after that, reclaim with ReleaseManagedShares.
     // Contract shares (NULL_ID issuer) need contractIndex = the paying contract.
     PUBLIC_PROCEDURE_WITH_LOCALS(DepositHoldingAsset)
     {
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.poolId >= QPOOL_MAX_POOLS || input.amount == 0 || input.seatUnits == 0
             || input.asset.assetName == 0
             || (input.asset.issuer != NULL_ID && input.contractIndex != 0))
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
         }
         locals.pool = state.get().pools.get(input.poolId);
         if (locals.pool.active == 0)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_NOT_FOUND; return;
         }
-        // Creator only (D16), checked before anything else.
+        // Creator only, checked before anything else.
         if (qpi.invocator() != locals.pool.creator)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_NOT_AUTHORIZED; return;
         }
         // Pool's own quotas: deposits, holding slots, seat rows.
@@ -6381,7 +6436,6 @@ struct QPOOL : public ContractBase
             || locals.pool.ownershipRows >= QPOOL_MAX_OWNERSHIP_PER_POOL
             || state.get().ownership.population() >= QPOOL_MAX_OWNERSHIP)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_CAPACITY; return;
         }
         // Creator needs a roster slot too if not already a member.
@@ -6390,7 +6444,6 @@ struct QPOOL : public ContractBase
         CALL(JoinCheck, locals.jcIn, locals.jcOut);
         if (locals.jcOut.full != 0)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_CAPACITY; return;
         }
         for (locals.newHoldingId = state.get().holdingFreeHint; locals.newHoldingId < QPOOL_MAX_HOLDINGS; locals.newHoldingId++)
@@ -6400,7 +6453,6 @@ struct QPOOL : public ContractBase
         }
         if (locals.newHoldingId >= QPOOL_MAX_HOLDINGS)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_CAPACITY; return;
         }
         // Resolved once, reused below (CheckSource, the secondary index, and
@@ -6423,40 +6475,17 @@ struct QPOOL : public ContractBase
         CALL(CheckSource, locals.srcIn, locals.srcOut);
         if (locals.srcOut.returnCode != QPOOL_OK)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = locals.srcOut.returnCode; return;
         }
-        // The payer's token list must have room before any share moves: once the shares belong to
-        // QPOOL, ReleaseManagedShares can't give them back.
-        if (input.asset.issuer != NULL_ID)
-        {
-            locals.effectivePayer = (locals.resolvedPayer != NULL_ID) ? locals.resolvedPayer : input.asset.issuer;
-            locals.nameTracked = 0;
-            if (state.get().payerAssetNames.get(locals.effectivePayer, locals.payerNames))
-            {
-                for (locals.pn = 0; locals.pn < locals.payerNames.count && locals.pn < QPOOL_MAX_TOKENS_PER_PAYER; locals.pn++)
-                {
-                    if (locals.payerNames.names.get(locals.pn) == input.asset.assetName) locals.nameTracked = 1;
-                }
-                if (locals.nameTracked == 0 && locals.payerNames.count >= QPOOL_MAX_TOKENS_PER_PAYER)
-                {
-                    if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
-                    output.returnCode = QPOOL_ERR_CAPACITY; return;
-                }
-            }
-            else if (state.get().payerAssetNames.population() >= QPOOL_MAX_SOURCES)
-            {
-                if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
-                output.returnCode = QPOOL_ERR_CAPACITY; return;
-            }
-        }
+        // CheckSource also checked the payer's token list has room: once the shares belong to QPOOL,
+        // ReleaseManagedShares can't give them back.
+        locals.effectivePayer = (locals.resolvedPayer != NULL_ID) ? locals.resolvedPayer : input.asset.issuer;
         // The depositor must genuinely hold the shares under SC management.
         locals.managed = qpi.numberOfShares(input.asset,
             AssetOwnershipSelect::byOwner(qpi.invocator()),
             AssetPossessionSelect::byPossessor(qpi.invocator()));
         if (locals.managed < (sint64)input.amount)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_INSUFFICIENT_BALANCE; return;
         }
         locals.xfer = qpi.transferShareOwnershipAndPossession(
@@ -6464,7 +6493,6 @@ struct QPOOL : public ContractBase
             qpi.invocator(), qpi.invocator(), (sint64)input.amount, SELF);
         if (locals.xfer < 0)
         {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_TRANSFER_FAILED; return;
         }
 
@@ -6497,7 +6525,6 @@ struct QPOOL : public ContractBase
         {
             qpi.transferShareOwnershipAndPossession(input.asset.assetName, input.asset.issuer,
                 SELF, SELF, (sint64)input.amount, qpi.invocator());
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = locals.regOut.returnCode; return;
         }
 
@@ -6541,7 +6568,6 @@ struct QPOOL : public ContractBase
         {
             // Can't happen: room was checked above, nothing added since.
             // If it somehow did, whatever was attached goes back once.
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_CAPACITY; return;
         }
 
@@ -6551,7 +6577,6 @@ struct QPOOL : public ContractBase
         state.mut().pools.set(input.poolId, locals.pool);
 
         // Interactions last: QU goes back; deposit costs venue's transfer fee.
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         output.holdingId = locals.newHoldingId;
         output.returnCode = QPOOL_OK;
     }
@@ -6597,10 +6622,17 @@ struct QPOOL : public ContractBase
     // ======================== Position market (buy-outs) ========================
 
     // Offers part/all of a position for sale; not vote-gated (exit can't be trapped).
-    // Only a worth-something seat (not retired, not an unsettled IPO) can be offered (C100, C055).
+    // Only a worth-something seat (not retired, not an unsettled IPO) can be offered.
     PUBLIC_PROCEDURE_WITH_LOCALS(OfferPosition)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.holdingId >= QPOOL_MAX_HOLDINGS || input.costUnits == 0 || input.askPrice == 0)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -6621,14 +6653,14 @@ struct QPOOL : public ContractBase
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
         }
-        // Seat stays with its owner until its vote can't be cast again (C003).
+        // Seat stays with its owner until its vote can't be cast again.
         if ((uint64)qpi.tick() <= locals.own.voteLockUntilTick)
         {
             output.returnCode = QPOOL_ERR_SEAT_LOCKED; return;
         }
         locals.fk.seller = qpi.invocator();
         locals.fk.holdingId = input.holdingId;
-        // New offers count against the pool's quota (C013); edits don't.
+        // New offers count against the pool's quota; edits don't.
         locals.pool = state.get().pools.get(locals.h.poolId);
         locals.isNew = 1;
         if (state.get().offers.get(locals.fk, locals.f))
@@ -6672,7 +6704,14 @@ struct QPOOL : public ContractBase
     //     works while cost units are QU.
     PUBLIC_PROCEDURE_WITH_LOCALS(RescaleHolding)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         if (input.holdingId >= QPOOL_MAX_HOLDINGS || input.factor < 2 || input.factor > 1000000)
         {
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -6718,10 +6757,13 @@ struct QPOOL : public ContractBase
             }
         }
 
-        // Rescale every member's row for this holding in lockstep with the
-        // holding itself -- cost and payoutDebtX64 move opposite directions
-        // (cost up, debt down by the same factor) so each member's pending
-        // claim (cost * (payoutPerCostX64 - payoutDebtX64)) is unchanged.
+        // Cost goes up and the payout rate and every member's debt go down by the same factor, so each
+        // pending claim cost * (payoutPerCostX64 - payoutDebtX64) stays the same. The rate rounds down
+        // and debts round up (never above the new rate): rounding can only shrink a claim, never let
+        // members claim more than was credited.
+        locals.added = locals.h.costBasis * (input.factor - 1);
+        locals.h.costBasis = locals.h.costBasis * input.factor;
+        locals.h.payoutPerCostX64 = div(locals.h.payoutPerCostX64, (uint128)input.factor);
         locals.ok.holdingId = input.holdingId;
         for (locals.i = 0; locals.i < locals.pool.contributorCount && locals.i < QPOOL_MAX_CONTRIBUTORS_PER_POOL; locals.i++)
         {
@@ -6729,19 +6771,15 @@ struct QPOOL : public ContractBase
             if (state.get().ownership.get(locals.ok, locals.own))
             {
                 locals.own.cost = locals.own.cost * input.factor;
-                locals.own.payoutDebtX64 = div(locals.own.payoutDebtX64, (uint128)input.factor);
+                locals.own.payoutDebtX64 = div(locals.own.payoutDebtX64 + (uint128)(input.factor - 1), (uint128)input.factor);
+                if (locals.own.payoutDebtX64 > locals.h.payoutPerCostX64) locals.own.payoutDebtX64 = locals.h.payoutPerCostX64;
                 state.mut().ownership.set(locals.ok, locals.own);
             }
         }
-
-        // committedTotal sums the costBasis of the pool's bought holdings; keep it in step.
-        locals.added = locals.h.costBasis * (input.factor - 1);
-        locals.h.costBasis = locals.h.costBasis * input.factor;
-        locals.h.payoutPerCostX64 = div(locals.h.payoutPerCostX64, (uint128)input.factor);
         state.mut().holdings.set(input.holdingId, locals.h);
+        // committedTotal sums the costBasis of the pool's bought holdings; keep it in step.
         if (locals.h.deposited == 0)
         {
-            locals.pool = state.get().pools.get(locals.h.poolId);      // re-read: nothing above wrote it, but be exact
             locals.pool.committedTotal = sadd(locals.pool.committedTotal, locals.added);
             state.mut().pools.set(locals.h.poolId, locals.pool);
         }
@@ -6752,7 +6790,14 @@ struct QPOOL : public ContractBase
 
     PUBLIC_PROCEDURE_WITH_LOCALS(CancelOffer)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         locals.fk.seller = qpi.invocator();
         locals.fk.holdingId = input.holdingId;
         if (!state.get().offers.get(locals.fk, locals.f)) { output.returnCode = QPOOL_ERR_NO_OFFER; return; }
@@ -6765,9 +6810,9 @@ struct QPOOL : public ContractBase
     }
 
     // Fills an offer: QU to seller, cost units to buyer; the asset itself never moves.
-    // Buyer names both costUnits and price (C033); mismatch on either is OFFER_CHANGED.
-    // expectedShares must match live shares too (F-02 fix: a sale can't gut backing mid-purchase).
-    // All refusals come before the first write, cheapest checks first (D23).
+    // Buyer names both costUnits and price; mismatch on either is OFFER_CHANGED.
+    // expectedShares must match live shares too (a sale can't gut backing mid-purchase).
+    // All refusals come before the first write, cheapest checks first.
     PUBLIC_PROCEDURE_WITH_LOCALS(BuyPosition)
     {
         if (input.holdingId >= QPOOL_MAX_HOLDINGS || input.seller == NULL_ID
@@ -6810,7 +6855,7 @@ struct QPOOL : public ContractBase
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_SETTLEMENT_PENDING; return;
         }
-        // F-02 fix: expectedShares must equal shares NOW, so a sale can't gut backing mid-purchase.
+        // expectedShares must equal shares NOW, so a sale can't gut backing mid-purchase.
         if (locals.h.shares != input.expectedShares)
         {
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
@@ -6841,7 +6886,7 @@ struct QPOOL : public ContractBase
         }
         // Without this check, buying a seat would be a back door into a
         // permissioned pool: ownership and voting weight with no admission.
-        // Members (and the creator, D7) are always admitted regardless of the
+        // Members (and the creator) are always admitted regardless of the
         // allow-list, so this only concerns a brand-new buyer (JoinCheck's isNew).
         // Going private never blocks a seat trade between existing members.
         locals.pool = state.get().pools.get(locals.h.poolId);
@@ -6874,7 +6919,7 @@ struct QPOOL : public ContractBase
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
         }
-        // Checked before SyncHolding writes, so a refusal costs nothing (D23).
+        // Checked before SyncHolding writes, so a refusal costs nothing.
         locals.buyerKey.member = qpi.invocator();
         locals.buyerKey.holdingId = input.holdingId;
         locals.buyerExisted = state.get().ownership.contains(locals.buyerKey) ? 1 : 0;
@@ -6884,7 +6929,7 @@ struct QPOOL : public ContractBase
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_CAPACITY; return;
         }
-        // Stale offers drop; a voted-and-locked seat can't change hands yet (C003).
+        // Stale offers drop; a voted-and-locked seat can't change hands yet.
         locals.sellerKey.member = input.seller;
         locals.sellerKey.holdingId = input.holdingId;
         if (!state.get().ownership.get(locals.sellerKey, locals.sellerOwn)
@@ -6989,8 +7034,6 @@ struct QPOOL : public ContractBase
         output.returnCode = QPOOL_OK;
     }
 
-    // ======================== Registration ========================
-
     // ======================== BuyAndBurnQpay ========================
     // Spends qpayBuyPot (10% of epoch revenue) buying QPAY on QX, burning it.
     // Permissionless; spends at most QPOOL_QPAY_MAX_SPEND_PER_EPOCH per epoch.
@@ -7015,7 +7058,14 @@ struct QPOOL : public ContractBase
     };
     PUBLIC_PROCEDURE_WITH_LOCALS(BuyAndBurnQpay)
     {
-        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+        // Action fee, burned into the execution-fee reserve even if the call is refused (anti-spam).
+        if (qpi.invocationReward() < QPOOL_ACTION_FEE)
+        {
+            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+            output.returnCode = QPOOL_ERR_INSUFFICIENT_FEE; return;
+        }
+        if (qpi.invocationReward() > QPOOL_ACTION_FEE) qpi.transfer(qpi.invocator(), qpi.invocationReward() - QPOOL_ACTION_FEE);
+        qpi.burn(QPOOL_ACTION_FEE);
         output.returnCode = QPOOL_OK;
         output.bought = 0; output.spent = 0; output.burned = 0; output.potLeft = 0; output.unburned = 0;
         locals.pot = state.get().qpayBuyPot;
@@ -7186,7 +7236,11 @@ struct QPOOL : public ContractBase
         locals.any = (locals.spentTotal > 0 || locals.stranded > 0 || locals.feePaid > 0 || locals.burned > 0 || locals.boughtTotal > 0) ? 1 : 0;
         if (locals.any != 0)
         {
-            locals.spentAll = sadd(locals.spentAll, locals.feePaid);
+            // The pot pays what really left the balance: QX's refunds (unplaced remainders, fills below
+            // the bid price) came back into it, and the hand-over fee left it.
+            qpi.getEntity(SELF, locals.ent);
+            locals.balAfter = locals.ent.incomingAmount - locals.ent.outgoingAmount;
+            locals.spentAll = (locals.balBefore > locals.balAfter) ? locals.balBefore - locals.balAfter : 0;
             locals.left = (locals.pot > locals.spentAll) ? locals.pot - locals.spentAll : 0;
             state.mut().qpayBuyPot = locals.left;
             state.mut().qpayUnburned = state.get().qpayUnburned + locals.boughtTotal - locals.burned;
@@ -7235,21 +7289,19 @@ struct QPOOL : public ContractBase
         REGISTER_USER_PROCEDURE(BuyPosition, 12);
         REGISTER_USER_PROCEDURE(RebidIpo, 13);
         REGISTER_USER_PROCEDURE(SettleIpo, 14);
-        // id 15 (ReconcileIpo) stays reserved, deleted.
-        REGISTER_USER_PROCEDURE(DepositHoldingAsset, 16);
-        REGISTER_USER_PROCEDURE(SetAdmission, 17);
-        REGISTER_USER_PROCEDURE(SetPermissioned, 18);
-        REGISTER_USER_PROCEDURE(ReleaseManagedShares, 19);
-        REGISTER_USER_PROCEDURE(CloseEmptyPool, 20);
-        // id 21 (EvictSquat) is removed: ledgers are keyed by asset name, so a deposit can't block another token.
-        REGISTER_USER_PROCEDURE(BuyAndBurnQpay, 22);
-        REGISTER_USER_PROCEDURE(CancelQxBid, 23);
-        REGISTER_USER_PROCEDURE(SetPoolAdmins, 24);
-        REGISTER_USER_PROCEDURE(CancelQxAsk, 25);
-        REGISTER_USER_PROCEDURE(RegisterDividendPayer, 26);
-        REGISTER_USER_PROCEDURE(JoinPool, 27);
-        REGISTER_USER_PROCEDURE(RescaleHolding, 28);
-        REGISTER_USER_PROCEDURE(PayDividend, 29);
+        REGISTER_USER_PROCEDURE(DepositHoldingAsset, 15);
+        REGISTER_USER_PROCEDURE(SetAdmission, 16);
+        REGISTER_USER_PROCEDURE(SetPermissioned, 17);
+        REGISTER_USER_PROCEDURE(ReleaseManagedShares, 18);
+        REGISTER_USER_PROCEDURE(CloseEmptyPool, 19);
+        REGISTER_USER_PROCEDURE(BuyAndBurnQpay, 20);
+        REGISTER_USER_PROCEDURE(CancelQxBid, 21);
+        REGISTER_USER_PROCEDURE(SetPoolAdmins, 22);
+        REGISTER_USER_PROCEDURE(CancelQxAsk, 23);
+        REGISTER_USER_PROCEDURE(RegisterDividendPayer, 24);
+        REGISTER_USER_PROCEDURE(JoinPool, 25);
+        REGISTER_USER_PROCEDURE(RescaleHolding, 26);
+        REGISTER_USER_PROCEDURE(PayDividend, 27);
     }
 
     INITIALIZE()
@@ -7261,11 +7313,11 @@ struct QPOOL : public ContractBase
     // 1. Walks new zero-issuer names, records as 'known, never paired'.
     // 2. First call ever: just sets the baseline, pairs nothing.
     // 3. Pairs n new names with q queued indices by fingerprint.
-    //    A fingerprint tie resolves only via exact bidder-list comparison (K8.5).
+    //    A fingerprint tie resolves only via exact bidder-list comparison.
     //    Anything unprovable quarantines whole epoch: nothing paired, nothing lost (GetNameRegistry).
     // 4. Queue emptied regardless of outcome.
-    struct PairNames_input {};
-    struct PairNames_output {};
+    typedef NoData PairNames_input;
+    typedef NoData PairNames_output;
     struct PairNames_locals
     {
         AssetIssuanceIterator it; AssetPossessionIterator pit;
@@ -7274,16 +7326,16 @@ struct QPOOL : public ContractBase
         Array<uint64, QPOOL_NAME_QUEUE_CAP> newFp;      // the fingerprint of the holders of each
         Array<uint64, QPOOL_NAME_QUEUE_CAP> pick;       // the queue position each is paired with
         Array<uint64, QPOOL_NAME_QUEUE_CAP> taken;      // how many names picked each queue position
-        // Distinct holders per new name, for the K8.5 tie-recovery comparison.
+        // Distinct holders per new name, for tie recovery.
         Array<id, QPOOL_NAME_QUEUE_CAP * QPOOL_TIE_HOLDERS_MAX> newHolderId;
         Array<uint64, QPOOL_NAME_QUEUE_CAP * QPOOL_TIE_HOLDERS_MAX> newHolderShares;
         Array<uint64, QPOOL_NAME_QUEUE_CAP> newDistinct;
         Asset asset;
         uint64 baseline; uint64 steps; uint64 walkEnded; uint64 name; uint64 n; uint64 q; uint64 ok; uint64 structOk;
         uint64 i; uint64 j; uint64 cnt; uint64 hit; uint64 idx; uint64 holders; uint64 fp;
-        // K8.5: per-name holder capture and sum-tie recovery locals
+        // per-name holder capture and sum-tie recovery locals
         id holder; uint64 nd; uint64 nk; uint64 nfoundAt; uint64 nbase;
-        uint64 rcnt; uint64 rhit; uint64 qbase; uint64 ck; uint64 match; uint64 allMatch; uint64 fullMatch;
+        uint64 rhit; uint64 qbase; uint64 ck; uint64 match; uint64 allMatch; uint64 fullMatch;
     };
     PRIVATE_PROCEDURE_WITH_LOCALS(PairNames)
     {
@@ -7432,7 +7484,7 @@ struct QPOOL : public ContractBase
             }
         }
 
-        // K8.5 recovery: proves (never guesses) ties via exact bidder-list comparison.
+        // Tie recovery: proves (never guesses) ties via exact bidder-list comparison.
         // Unprovable cases quarantine the epoch.
         if (locals.ok == 0 && locals.structOk != 0 && locals.n > 1)
         {
@@ -7533,7 +7585,7 @@ struct QPOOL : public ContractBase
     // refund escrow pays out the rest. Only if the shares can't be counted is the snapshot kept.
     // Fallbacks are counted in ipoReconcileFallbacks. Runs once per target (reconciled).
     struct ReconcileIpoTarget_input { uint64 rowIdx; };
-    struct ReconcileIpoTarget_output { uint32 unused; };
+    typedef NoData ReconcileIpoTarget_output;
     struct ReconcileIpoTarget_locals
     {
         IpoTarget row; uint64 epoch; uint64 t; uint64 ok; uint64 changed;
@@ -7685,7 +7737,6 @@ struct QPOOL : public ContractBase
                 }
             }
             locals.row.finalPrice = locals.clear;
-            locals.row.wonShares = locals.won;
             if (locals.changed != 0) state.mut().ipoReconcileChanged = sadd(state.get().ipoReconcileChanged, 1ULL);
         }
         else if (locals.haveWon != 0)
@@ -7718,7 +7769,6 @@ struct QPOOL : public ContractBase
                 state.mut().ipoSeats.set(locals.key, locals.seat);
             }
             locals.row.finalPrice = locals.clear;
-            locals.row.wonShares = locals.won;
             state.mut().ipoReconcileFallbacks = sadd(state.get().ipoReconcileFallbacks, 1ULL);
         }
         else
@@ -7837,7 +7887,7 @@ struct QPOOL : public ContractBase
     {
         SourceKey key; SourceLedger led; Asset asset; AssetPossessionIterator it;
         uint128 scaled; uint64 fee; uint64 net; uint64 held; uint64 unrec; uint64 att;
-        Holding hq; uint64 qi; uint64 qhid; uint64 qleft; uint64 qtake; uint64 qpart; uint64 qgiven; uint64 qaside; uint64 qfirst; uint64 qfirstId;
+        Holding hq; uint64 qhid; uint64 qleft; uint64 qtake; uint64 qpart; uint64 qgiven; uint64 qaside; uint64 qfirst; uint64 qfirstId;
         uint64 qk;
         // Splits unrecognised shares: fillU (bid fills), askU (unsold asks), rest to nobody.
         uint64 fillU; uint64 askU; uint64 bidSlice; uint64 askSlice; uint64 esc; uint64 total; uint64 toRev;
@@ -7877,7 +7927,6 @@ struct QPOOL : public ContractBase
                 if (locals.led.qxCount > 0)
                 {
                     locals.hkB.asset = locals.asset;
-                    locals.hkB.price = 0;
                     CALL(QxBidRest, locals.hkB, locals.hkBo);
                     if (locals.hkBo.returnCode != QPOOL_OK) locals.hkOk = 0; else locals.hkLb = locals.hkBo.total;
                 }
@@ -7969,7 +8018,7 @@ struct QPOOL : public ContractBase
                 locals.qleft = locals.fillU;
                 locals.qgiven = 0;
                 locals.qfirst = 0;
-                for (locals.qk = 0; locals.qk < locals.led.qxCount && locals.qk < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.qk++)
+                for (locals.qk = 0; locals.qk < locals.led.qxCount && locals.qk < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.qk++)
                 {
                     if (locals.qleft == 0) break;
                     locals.qhid = locals.led.qxHold.get(locals.qk);
@@ -7997,7 +8046,7 @@ struct QPOOL : public ContractBase
                 locals.qleft = locals.askU;
                 locals.qgiven = 0;
                 locals.qfirst = 0;
-                for (locals.qk = 0; locals.qk < locals.led.askCount && locals.qk < QPOOL_MAX_QX_BIDS_PER_LEDGER; locals.qk++)
+                for (locals.qk = 0; locals.qk < locals.led.askCount && locals.qk < QPOOL_MAX_QX_ORDERS_PER_LEDGER; locals.qk++)
                 {
                     if (locals.qleft == 0) break;
                     locals.qhid = locals.led.askHold.get(locals.led.askCount - 1 - locals.qk);
@@ -8030,7 +8079,8 @@ struct QPOOL : public ContractBase
     // Pays a dividend for one token straight into its ledger. A plain transfer is attributed only
     // when its sender pays for exactly one tracked token; a payer of several tokens names the token
     // here (a plain transfer from such a wallet is handed back). Anyone may pay: the QU goes to the
-    // holdings of that token, less the management fee. Refunded if QPOOL tracks none of that token.
+    // holdings of that token, less the management fee. Refunded if QPOOL tracks none of that token, or
+// if it is less than QPOOL_MIN_DIVIDEND.
     struct PayDividend_input { Asset asset; };
     struct PayDividend_output { uint32 returnCode; uint64 paid; };
     struct PayDividend_locals
@@ -8041,7 +8091,7 @@ struct QPOOL : public ContractBase
     PUBLIC_PROCEDURE_WITH_LOCALS(PayDividend)
     {
         if (qpi.invocationReward() <= 0) { output.returnCode = QPOOL_ERR_INVALID_INPUT; return; }
-        if (input.asset.issuer == NULL_ID || input.asset.assetName == 0)
+        if (input.asset.issuer == NULL_ID || input.asset.assetName == 0 || qpi.invocationReward() < (sint64)QPOOL_MIN_DIVIDEND)
         {
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
             output.returnCode = QPOOL_ERR_INVALID_INPUT; return;
@@ -8105,6 +8155,17 @@ struct QPOOL : public ContractBase
                 ? QPOOL_SOURCE_CONTRACT : QPOOL_SOURCE_TOKEN;
             locals.key.assetName = 0;
             locals.tokenMatch = 1;
+            // Dust from anyone but QX/QSWAP is never booked: a wallet gets it back, a contract's stays
+            // untracked in the balance. Otherwise 1 QU per tick would force a state write each tick.
+            if (locals.key.kind == QPOOL_SOURCE_TOKEN && (uint64)input.amount < QPOOL_MIN_DIVIDEND
+                && input.sourceId != id(QPOOL_QX_CONTRACT_INDEX, 0, 0, 0) && input.sourceId != id(QPOOL_QSWAP_CONTRACT_INDEX, 0, 0, 0))
+            {
+                if (input.type == TransferType::standardTransaction && !qpi.isContractId(input.sourceId))
+                {
+                    qpi.transfer(input.sourceId, input.amount);
+                }
+                return;
+            }
             if (locals.key.kind == QPOOL_SOURCE_TOKEN)
             {
                 // A plain transfer carries sourceId but never an assetName (fixed system
@@ -8140,7 +8201,7 @@ struct QPOOL : public ContractBase
             }
         }
         // No ledger matched: QX/QSWAP mid-call payments park in globalUnattributed,
-        // everything else is revenue (C021: one write per arrival, not fixed).
+        // everything else is revenue (one write per arrival, not fixed).
         if (input.type == TransferType::qpiTransfer
             && (input.sourceId == id(QPOOL_QX_CONTRACT_INDEX, 0, 0, 0) || input.sourceId == id(QPOOL_QSWAP_CONTRACT_INDEX, 0, 0, 0)))
         {
@@ -8158,7 +8219,7 @@ struct QPOOL : public ContractBase
     // Splits revenue to QPOOL's shares; only what leaves is deducted.
     struct END_EPOCH_locals
     {
-        Entity ent; uint64 contractBalance; uint64 amount;
+        Entity ent; uint64 contractBalance; uint64 amount; uint64 repay; sint64 reserve; uint64 missing;
         uint64 shareholderCut; uint64 qpayhubCut; uint64 potCut; uint64 burnCut; uint64 perShare; uint64 paid; uint64 distributed;
         uint64 qtreatCut; uint64 qdogeCut;
         QTREAT::DepositDividends_input qtIn; QTREAT::DepositDividends_output qtOut;
@@ -8173,7 +8234,7 @@ struct QPOOL : public ContractBase
         uint64 runPrice; uint64 runCount; uint64 runKnown; IpoPriceKey key; IpoSeat seat;
         // the success queue (names of the shares of IPOs that end now)
         uint64 qi; uint64 qj; uint64 qs; uint64 qlen; uint64 qfp; sint64 qprice;
-        // K8.5: the distinct bidders of the queue position being captured (see QPOOL_TIE_HOLDERS_MAX)
+        // the distinct bidders of the queue position being captured (see QPOOL_TIE_HOLDERS_MAX)
         id qbidder; uint64 qdistinct; uint64 qk; uint64 qfoundAt; uint64 qbase;
     };
     END_EPOCH_WITH_LOCALS()
@@ -8251,7 +8312,7 @@ struct QPOOL : public ContractBase
         // ---- Success queue: indices whose IPO ends now with a full book ----
         // ipoBidPrice: -1 = no contract (scan stops), -2 = not mid-IPO, 0 = book not full.
         // One fill per epoch; overflow sets the flag and refuses this epoch's pairing.
-        // Fingerprint = sum of hashed bidders; also captures distinct bidders for K8.5 tie-proving.
+        // Fingerprint = sum of hashed bidders; also captures distinct bidders for tie-proving.
         if (state.get().nameQueueEpoch != (uint64)qpi.epoch())
         {
             state.mut().nameQueueEpoch = (uint64)qpi.epoch();
@@ -8323,6 +8384,14 @@ struct QPOOL : public ContractBase
         }
 
         // ---- Revenue split: 40/20/18/10/10/2, no minimum ----
+        // Sale fees revenue couldn't cover earlier are repaid first: that QU stays in the balance, where
+        // it backs the members' money it was taken from.
+        if (state.get().revenueDeficit > 0 && state.get().pendingRevenue > 0)
+        {
+            locals.repay = (state.get().revenueDeficit < state.get().pendingRevenue) ? state.get().revenueDeficit : state.get().pendingRevenue;
+            state.mut().revenueDeficit = state.get().revenueDeficit - locals.repay;
+            state.mut().pendingRevenue = state.get().pendingRevenue - locals.repay;
+        }
         qpi.getEntity(SELF, locals.ent);
         locals.contractBalance = locals.ent.incomingAmount - locals.ent.outgoingAmount;
         // QPAY pot is earmarked, not revenue; never paid out here.
@@ -8337,6 +8406,14 @@ struct QPOOL : public ContractBase
         locals.potCut = div((uint128)locals.amount * (uint128)QPOOL_REVENUE_QPAYBUY_PERMILLE, (uint128)1000ULL).low;
         locals.qdogeCut = div((uint128)locals.amount * (uint128)QPOOL_REVENUE_QDOGEBUY_PERMILLE, (uint128)1000ULL).low;
         locals.distributed = 0;
+        // A low execution-fee reserve is refilled first: what it misses below the target comes out of the
+        // shareholders' part, which the final burn below then sends to the reserve.
+        locals.reserve = qpi.queryFeeReserve(SELF_INDEX);
+        if (locals.reserve < QPOOL_FEE_RESERVE_TARGET)
+        {
+            locals.missing = (uint64)(QPOOL_FEE_RESERVE_TARGET - ((locals.reserve > 0) ? locals.reserve : 0));
+            locals.shareholderCut = (locals.shareholderCut > locals.missing) ? locals.shareholderCut - locals.missing : 0;
+        }
 
         // 40%: the holders of QPOOL's 676 shares, floor per share.
         locals.perShare = div(locals.shareholderCut, (uint64)NUMBER_OF_COMPUTORS);
@@ -8382,21 +8459,21 @@ struct QPOOL : public ContractBase
             locals.contractBalance -= locals.potCut;
         }
 
+        locals.qdogeAsset.issuer = ID(
+            _Q, _D, _O, _G, _E, _E, _E, _S,
+            _K, _Y, _P, _A, _I, _C, _E, _C,
+            _H, _E, _A, _H, _O, _X, _P, _U,
+            _L, _E, _O, _A, _D, _T, _K, _G,
+            _E, _J, _H, _A, _V, _Y, _P, _F,
+            _K, _H, _L, _E, _W, _G, _X, _X,
+            _Z, _Q, _U, _G, _I, _G, _M, _B
+        );
+        locals.qdogeAsset.assetName = QPOOL_QDOGE_ASSET_NAME;
         // 10%: buy and burn QDOGE on QSWAP inline, atomically.
         // QSWAP keeps QSWAP_ADDITIONAL_FEE (QPOOL_QSWAP_SELL_FEE) of the QU sent, so the quote is for the rest;
-        // a cut that doesn't cover the fee is left to the burn below.
-        if (locals.qdogeCut > (uint64)QPOOL_QSWAP_SELL_FEE && locals.qdogeCut <= locals.contractBalance)
+        // a cut under 10x that fee (QSWAP would keep over 10% of it) is left to the burn below.
+        if (locals.qdogeCut >= 10 * (uint64)QPOOL_QSWAP_SELL_FEE && locals.qdogeCut <= locals.contractBalance)
         {
-            locals.qdogeAsset.issuer = ID(
-                _Q, _D, _O, _G, _E, _E, _E, _S,
-                _K, _Y, _P, _A, _I, _C, _E, _C,
-                _H, _E, _A, _H, _O, _X, _P, _U,
-                _L, _E, _O, _A, _D, _T, _K, _G,
-                _E, _J, _H, _A, _V, _Y, _P, _F,
-                _K, _H, _L, _E, _W, _G, _X, _X,
-                _Z, _Q, _U, _G, _I, _G, _M, _B
-            );
-            locals.qdogeAsset.assetName = QPOOL_QDOGE_ASSET_NAME;
             // Quote first: a dead pool can't silently eat the cut.
             locals.qdQuoteIn.assetIssuer = locals.qdogeAsset.issuer;
             locals.qdQuoteIn.assetName = locals.qdogeAsset.assetName;
@@ -8440,16 +8517,6 @@ struct QPOOL : public ContractBase
         // shares that pools deposited, which QPOOL already manages.
         if (state.get().qdogeUnburned > 0)
         {
-            locals.qdogeAsset.issuer = ID(
-                _Q, _D, _O, _G, _E, _E, _E, _S,
-                _K, _Y, _P, _A, _I, _C, _E, _C,
-                _H, _E, _A, _H, _O, _X, _P, _U,
-                _L, _E, _O, _A, _D, _T, _K, _G,
-                _E, _J, _H, _A, _V, _Y, _P, _F,
-                _K, _H, _L, _E, _W, _G, _X, _X,
-                _Z, _Q, _U, _G, _I, _G, _M, _B
-            );
-            locals.qdogeAsset.assetName = QPOOL_QDOGE_ASSET_NAME;
             locals.qdBurnNow = state.get().qdogeUnburned;
             locals.qdMgIn.asset = locals.qdogeAsset;
             locals.qdMgIn.numberOfShares = (sint64)locals.qdBurnNow;
@@ -8482,7 +8549,7 @@ struct QPOOL : public ContractBase
     }
 
     // PRE hook on QX TransferShareManagementRights, first step of a deposit.
-    // Refuses before shares get stuck undepositable later (audit C032). For a token handed over by
+    // Refuses before shares get stuck undepositable later. For a token handed over by
     // its holder (not QPOOL's own moves), keyed like the deposit will be -- under the token's
     // accepted payer, else its issuer:
     //   - SOURCE_CONFLICT: that ledger is bound to another issuer's token of the same name;
@@ -8530,7 +8597,12 @@ struct QPOOL : public ContractBase
                 {
                     if (locals.list.names.get(locals.i) == input.asset.assetName) locals.listed = 1;
                 }
-                if (locals.listed == 0 && locals.list.count >= QPOOL_MAX_TOKENS_PER_PAYER) output.allowTransfer = false;
+                // Same rule as CheckSource: list full, or a contract payer that already pays another token.
+                if (locals.listed == 0 && (locals.list.count >= QPOOL_MAX_TOKENS_PER_PAYER
+                    || (locals.list.count > 0 && qpi.isContractId(locals.key.source))))
+                {
+                    output.allowTransfer = false;
+                }
             }
         }
     }
