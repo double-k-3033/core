@@ -455,7 +455,7 @@ constexpr struct ContractDescription
     {"QPAYHUB", 231, 10000, sizeof(QPAYHUB::StateData)}, // proposal in epoch 229, IPO in 230, construction and first use in 231
     {"QTREAT", 233, 10000, sizeof(QTREAT::StateData)}, // proposal in epoch 231, IPO in 232, construction and first use in 233
     {"QPUMP", 238, 10000, sizeof(QPUMP::StateData)}, // proposal in epoch 236, IPO in 237, construction and first use in 238
-    {"QPOOL", 246, 10000, sizeof(QPOOL::StateData)}, // proposal in epoch 244, IPO in 245, construction and first use in 246
+    {"QPOOL", 249, 10000, sizeof(QPOOL::StateData)}, // proposal in epoch 247, IPO in 248, construction and first use in 249
     // new contracts should be added above this line
 #ifdef INCLUDE_CONTRACT_TEST_EXAMPLES
     {"TESTEXA", 138, 10000, sizeof(TESTEXA::StateData)},
