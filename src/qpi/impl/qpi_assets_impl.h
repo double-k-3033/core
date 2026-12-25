@@ -517,7 +517,7 @@ bool QPI::QpiContextProcedureCall::distributeDividends(long long amountPerShare)
                 if (!contractActionTracker.addQuTransfer(_currentContractId, possession.publicKey, dividend))
                     __qpiAbort(ContractErrorTooManyActions);
 
-                __qpiNotifyPostIncomingTransfer(_currentContractId, possession.publicKey, dividend, TransferType::qpiDistributeDividends);
+                __qpiNotifyPostIncomingTransfer(_currentContractId, possession.publicKey, dividend, TransferType::qpiDistributeDividends, asset);
 
                 const QuTransfer quTransfer = { _currentContractId, possession.publicKey, dividend };
                 logger.logQuTransfer(quTransfer);
