@@ -8267,13 +8267,14 @@ struct QPOOL : public ContractBase
         output.returnCode = QPOOL_OK;
     }
 
-    // Routes incoming QU by {sourceId, amount, type} alone (CreditSourceArrival credits a matched ledger).
+    // Routes incoming QU by {sourceId, amount, type}, plus dividendAsset when the payer is a contract
+    // that set it via qpi.payDividend() (CreditSourceArrival credits a matched ledger either way).
     // Unmatched: QX/QSWAP payments park in globalUnattributed, an ambiguous payer's plain transfer is
     // handed back, everything else is revenue.
     // Never call numberOfShares here: runs under universeLock (AssetPossessionIterator takes no lock).
     struct POST_INCOMING_TRANSFER_locals
     {
-        SourceKey key; PayerTokenNames payerNames; uint64 tokenMatch; uint64 ambiguous;
+        SourceKey key; PayerTokenNames payerNames; uint64 tokenMatch; uint64 ambiguous; uint64 i;
         CreditSourceArrival_input cIn; CreditSourceArrival_output cOut;
     };
     POST_INCOMING_TRANSFER_WITH_LOCALS()
@@ -8316,19 +8317,41 @@ struct QPOOL : public ContractBase
             if (locals.key.kind == QPOOL_SOURCE_TOKEN)
             {
                 // A plain transfer carries sourceId but never an assetName (fixed system
-                // struct). Only safe to attribute it when this payer has exactly one
-                // TOKEN ledger tracked right now; 2+ is handed back below rather than
-                // guessing which of several tokens it was for (PayDividend names it).
+                // struct) -- UNLESS the payer is itself a contract using qpi.payDividend(),
+                // which labels the asset directly in input.dividendAsset. That label is
+                // only a hint (not proof), so it's cross-checked against this payer's own
+                // registered token list before trusting it, and CreditSourceArrival below
+                // still only credits a ledger that actually exists for {payer, that name}.
+                // Lets a payer tracking 2+ tokens get auto-attributed instead of being
+                // handed back, as long as it's a contract that can set the label.
                 locals.tokenMatch = 0;
                 locals.ambiguous = 0;
                 if (state.get().payerAssetNames.get(input.sourceId, locals.payerNames))
                 {
-                    locals.tokenMatch = (locals.payerNames.count == 1) ? 1 : 0;
-                    locals.ambiguous = (locals.payerNames.count > 1) ? 1 : 0;
-                }
-                if (locals.tokenMatch != 0)
-                {
-                    locals.key.assetName = locals.payerNames.names.get(0);
+                    if (input.dividendAsset.assetName != 0)
+                    {
+                        for (locals.i = 0; locals.i < locals.payerNames.count; locals.i++)
+                        {
+                            if (locals.payerNames.names.get(locals.i) == input.dividendAsset.assetName)
+                            {
+                                locals.tokenMatch = 1;
+                                locals.key.assetName = input.dividendAsset.assetName;
+                                break;
+                            }
+                        }
+                    }
+                    // No usable label (plain transfer, or a label that doesn't match any
+                    // token this payer is registered for): fall back to the single-token
+                    // inference; 2+ untagged is handed back below (PayDividend names it).
+                    if (locals.tokenMatch == 0)
+                    {
+                        locals.tokenMatch = (locals.payerNames.count == 1) ? 1 : 0;
+                        locals.ambiguous = (locals.payerNames.count > 1) ? 1 : 0;
+                        if (locals.tokenMatch != 0)
+                        {
+                            locals.key.assetName = locals.payerNames.names.get(0);
+                        }
+                    }
                 }
             }
             if (locals.tokenMatch != 0)
